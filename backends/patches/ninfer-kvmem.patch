@@ -7646,7 +7646,7 @@ index fe4ad6a6..0a5953ed 100644
          out.vision_workspace = VisionWorkspaceMemorySummary{
              .aggregate_prompt_tokens = static_cast<std::uint32_t>(
 diff --git a/src/models/qwen3_5/program/program_impl.h b/src/models/qwen3_5/program/program_impl.h
-index 56e87ea8..d8eb03fa 100644
+index 56e87ea8aa2ed5f6b4670df6b5680523576f54fd..95adcafe89c8e095f37d10d43336a41aa3ccfff6 100644
 --- a/src/models/qwen3_5/program/program_impl.h
 +++ b/src/models/qwen3_5/program/program_impl.h
 @@ -1,4 +1,5 @@
@@ -7856,7 +7856,7 @@ index 56e87ea8..d8eb03fa 100644
 +    std::uint32_t reuse_anchor = 0;
 +    std::uint32_t reconstruction_frontier = 0;
 +    bool query_replayed = false;
-+    std::uint32_t pending_window_begin = 0, pending_window_end = 0;
++    std::uint32_t pending_window_begin = 0;
 +    std::uint64_t pending_io_epoch = 0;
 +    std::unique_ptr<KvmemAppendPreparation> pending_append;
 +    kvmem::StorageTicket pending_window_io;
@@ -8923,7 +8923,7 @@ index 00000000..17052b71
 +} // namespace ninfer::models::qwen3_5::detail
 diff --git a/src/models/qwen3_5/program/storage/kvmem_window.cpp b/src/models/qwen3_5/program/storage/kvmem_window.cpp
 new file mode 100644
-index 00000000..e3c4c804
+index 0000000000000000000000000000000000000000..be9206321050d48ac373bd5f4f2f0809e51fa79c
 --- /dev/null
 +++ b/src/models/qwen3_5/program/storage/kvmem_window.cpp
 @@ -0,0 +1,1599 @@
@@ -9556,8 +9556,9 @@ index 00000000..e3c4c804
 +    }
 +    auto& pending = sequence.window.pending_window;
 +    if (pending) {
-+        if (sequence.window.pending_window_begin != begin ||
-+            (end > sequence.window.pending_window_end && sequence.window.pending_window_end != begin))
++        // The backend owns the original append bound. Resume the same prefix
++        // before preparing the append chosen by this scheduling step.
++        if (sequence.window.pending_window_begin != begin)
 +            throw std::logic_error("KVMem pending window no longer matches its request boundary");
 +        for (;;) {
 +            const auto epoch = memory_io->completion_epoch();
@@ -9639,7 +9640,6 @@ index 00000000..e3c4c804
 +            auto session = std::make_unique<kvmem::MemorySession>(backend);
 +            session->prepare(backend->stamp(), selected, mandatory, budget);
 +            sequence.window.pending_window_begin = begin;
-+            sequence.window.pending_window_end = end;
 +            pending = std::move(session);
 +            return prepare_window(sequence, begin, end, false, allow_pending);
 +        }
