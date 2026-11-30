@@ -64,3 +64,10 @@ A bounded synthetic activation smoke on the original daily build passed a tool s
 and observed actual native P+D execution with joint CUDA Graph captures under
 the three-lane configuration. That check covers the serving path. It leaves
 Vision quality and broad numerical and throughput qualification open.
+
+## Known limitation
+
+This source snapshot can exit during concurrent serving if a resumed KVMem
+window no longer matches its request boundary. The
+[window-resume fix branch](https://github.com/qzshch/ninfer-kvmem/tree/fix/kvmem-resume-wider-prefill)
+tracks a separate change.
