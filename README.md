@@ -11,7 +11,7 @@ and hardware paths separately.
 
 | Release | What it contains |
 | --- | --- |
-| [Daily NInfer build](https://github.com/qzshch/ninfer-kvmem/releases/tag/ninfer-daily-20261201) | Linux x86-64 / WSL2 on NVIDIA Blackwell SM 120a. The Qwen 27B NVFP4 recipe uses three 256K lanes, INT8 KV, adaptive MTP4, GPU Vision and KVMem disk spill. See the [recipe and source pin](docs/ninfer-daily.md). |
+| [Daily NInfer recipe](docs/ninfer-daily.md) · binary pending | Linux x86-64 / WSL2 on NVIDIA Blackwell SM 120a. The Qwen 27B NVFP4 recipe uses three 256K lanes, INT8 KV, adaptive MTP4, GPU Vision and KVMem disk spill. See the [recipe and source pin](docs/ninfer-daily.md). |
 | [Inkling 2 Mini phase 1](https://github.com/qzshch/ninfer-kvmem/releases/tag/inkling2-kvmem-phase1) | Linux Blackwell preview for three 512K lanes, MXFP8 KV, disk recall and dSpark K7. See the [synthetic tests and quality limits](https://github.com/qzshch/ninfer-kvmem/blob/inkling2-kvmem-phase1/docs/inkling2-kvmem-phase1.md). |
 | [Official KVMem releases](https://github.com/kvmem/kvmem/releases) | Upstream Windows packages and other official downloads. Use the package notes for hardware support and setup. |
 

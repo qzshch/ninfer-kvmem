@@ -1,7 +1,6 @@
 # Daily NInfer build
 
-[NInfer daily release](https://github.com/qzshch/ninfer-kvmem/releases/tag/ninfer-daily-20261201)
-packages the Linux x86-64 server from source commit
+The Linux x86-64 release binary is pending. The daily recipe uses source commit
 [`59e55290`](https://github.com/qzshch/ninfer-kvmem/tree/59e55290184290686e9b33d8e8e6528e0bd65bf2).
 The [backend manifest](https://github.com/qzshch/ninfer-kvmem/blob/59e55290184290686e9b33d8e8e6528e0bd65bf2/backends/versions.json)
 pins NInfer and the KVMem integration patch. The release executable was rebuilt from that
