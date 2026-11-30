@@ -1,0 +1,1626 @@
+diff --git a/docs/inkling2.md b/docs/inkling2.md
+index 0c60dbdc9a504ad0a088272843713ebecce1959d..fc30c83980fab40622ab0662be3ec7359a6688c2 100644
+--- a/docs/inkling2.md
++++ b/docs/inkling2.md
+@@ -1,5 +1,43 @@
+ # Inkling 2 Mini
+ 
++## Experimental KVMem for text
++
++Use a single CUDA device and a text artifact with its independent per-pass KV
++and MXFP8 full-attention cache. The limit in `--max-context` is per sequence and
++includes both prompt and output. The eight full-attention visits allocate
++`B + R` rows per sequence. Each visit's original logical positions determine
++relative bias and causal visibility, even after the corresponding pages move.
++The sliding-window and convolution rings stay resident per sequence.
++
++```bash
++ninfer-serve /path/to/inkling2.ninfer --model-id inkling-2-mini \
++  --host 127.0.0.1 --port 18190 --max-context 524288 --max-concurrency 1 \
++  --kv-dtype mxfp8 --spec none --prefill-chunk 2048 --kvmem \
++  --kvmem-recall-strategy legacy --kvmem-budget 32768 --kvmem-gen-reserve 16384 \
++  --kvmem-host-mib 128 --kvmem-disk-mib 131072 --kvmem-disk-path "$KVMEM_SPILL_DIR"
++```
++
++The low Host quota forces file-backed reads in qualification. For the
++three-lane experiment, use `--max-concurrency 3 --spec dspark --draft-tokens 3`
++and an artifact with its `dspark` component. Use a larger Host quota for normal
++operation. The dSpark full-attention ring keeps at most `B` input tokens plus
++64 temporary rows per lane. Verification uses the existing eight-column target
++kernel, splitting wider batches into several verification calls.
++
++The experimental path reuses a matching live prefix in its slot. Slot
++export/import, detached prefix snapshots, Layerwise recall, image requests
++and alternate drafters are outside this path. Disk files are process-local.
++Cold-page I/O and copy completion currently block the executor at window
++preparation. Ordinary decode and speculative verification keep their graph
++buffers stable while the device page view changes between launches.
++
++For qualification, place a unique record outside the pinned sink and recent
++bands and leave room for an answer within 524,288 tokens. Check the returned
++record and an increase in `disk_read_bytes` during the recall turn. Repeat with
++three different records, three simultaneous decode requests, and nonzero
++dSpark offers and acceptances on each lane. Compare against the same recall
++configuration with `--spec none` using greedy sampling.
++
+ NInfer-all runs Thinking Machines' [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
+ (`Inkling2LoopForConditionalGeneration`; its text component `Inkling2ForCausalLM`), a looped
+ mixture-of-experts model of 26.4B parameters with 3.4B active per token (5.4B with its three
+diff --git a/src/models/inkling2/executor.cpp b/src/models/inkling2/executor.cpp
+index 25633b1ea44a547599b62e549bfe5815240d247a..6a1f538e0d67fe0b0c25cb767495f2ddaced5269 100644
+--- a/src/models/inkling2/executor.cpp
++++ b/src/models/inkling2/executor.cpp
+@@ -12,10 +12,12 @@
+ #include "core/tensor_parallel.h"
+ #include "core/vmm.h"
+ #include "core/weight_view.h"
++#include "kvmem/spill_io.hpp"
+ #include "models/divided_head.h"
+ #include "models/dspine/runtime.h"
+ #include "models/inkling2/cpu_experts.h"
+ #include "models/inkling2/kernels.h"
++#include "models/inkling2/kvmem_history.h"
+ #include "models/inkling2/kv_planes.h"
+ #include "models/inkling2/vision.h"
+ #include "ninfer/ops/linear.h"
+@@ -33,6 +35,7 @@
+ #include <atomic>
+ #include <cmath>
+ #include <cstring>
++#include <deque>
+ #include <limits>
+ #include <map>
+ #include <mutex>
+@@ -294,6 +297,14 @@ struct Executor::Impl {
+     DeviceBuffer d_tokens, d_positions, d_sequences, d_starts;
+     std::unique_ptr<PinnedHostBuffer> h_staging;
+     std::unique_ptr<CudaCompletionEvent> staged;
++    std::unique_ptr<kvmem::HostKvStorage> memory_storage;
++    std::deque<KvmemHistory> memory;
++    std::vector<int> memory_visits;
++    std::uint32_t memory_planes = 0;
++    DeviceBuffer d_memory_pages, d_memory_slots, d_memory_last, d_memory_query;
++    std::unique_ptr<PinnedHostBuffer> h_memory_pages, h_memory_payload;
++    std::unique_ptr<CudaCompletionEvent> memory_staged;
++    std::vector<float> memory_query;
+     DeviceBuffer logits_bf16;
+     std::unique_ptr<WorkspaceArena> workspace;
+     std::size_t workspace_bytes = 0;
+@@ -346,7 +357,20 @@ struct Executor::Impl {
+         // the device capture their graphs as everywhere else.
+         if (!model.expert_banks().empty() && serialized_copy_queue()) { options.cuda_graphs = false; }
+ 
+-        growing = !model.expert_banks().empty() && !options.expert_cache_bytes &&
++        const auto& km = options.kvmem;
++        if (km.selected_tokens &&
++            (!kvfmt.mxfp8() || options.loop_kv != LoopKvCache::PerPass || device.size() != 1 ||
++             options.dspine || options.dflash2 || options.checkpoints ||
++             km.recall_strategy != kvmem::RecallStrategy::Legacy ||
++             km.selected_tokens % kMemoryPage || km.reserve_tokens % kMemoryPage ||
++             km.reserve_tokens < kMemoryPage || km.device_tokens() > options.max_context ||
++             km.recent_blocks() == 0 ||
++             std::uint64_t(km.sink_blocks()) + km.recent_blocks() > km.selected_tokens / kMemoryPage ||
++             km.host_bytes == 0 || (km.disk_bytes != 0) != !km.disk_path.empty())) {
++            throw std::invalid_argument("Inkling KVMem requires single-GPU MXFP8, per-pass KV, "
++                                        "Legacy recall and valid 64-token budgets");
++        }
++        growing = !km.selected_tokens && !model.expert_banks().empty() && !options.expert_cache_bytes &&
+                   vmm::granularity(device_id) != 0;
+         hidden      = int(config.hidden_size);
+         query_heads = int(config.num_attention_heads);
+@@ -363,12 +387,16 @@ struct Executor::Impl {
+             throw std::invalid_argument("inkling2 executor: drafts beyond the histories");
+         }
+         options.prefill_chunk = std::min<std::uint32_t>(options.prefill_chunk, 4096);
++        if (km.selected_tokens) {
++            options.prefill_chunk = std::min(options.prefill_chunk, km.reserve_tokens);
++        }
+         // A verification writes a round's drafts past the window before keeping only some, and
+         // rewind() goes back as far as the histories allow (kR less the taps and the drafts): the
+         // ring holds the window and kR slots beyond it, no more, since 40 visits keep one each.
+         ring         = int(round_up(config.sliding_window + kR, 16));
+         prefill_ring = int(round_up(config.sliding_window + options.prefill_chunk, 256));
+-        global_slots = int(round_up(options.max_context + 1, 256));
++        global_slots = km.selected_tokens ? int(km.device_tokens())
++                                          : int(round_up(options.max_context + 1, 256));
+         positions.assign(options.sequences, 0);
+         ring_floor.assign(options.sequences, 0);
+         const auto& w  = model.weights();
+@@ -542,6 +570,7 @@ struct Executor::Impl {
+         staged      = std::make_unique<CudaCompletionEvent>(device);
+         logits_bf16 = DeviceBuffer(std::size_t(vocab) * kMaxLogitRows * 2);
+         if (options.dspark) { plan_spark(device_id, sequences); }
++        if (km.selected_tokens) { plan_memory(); }
+         for (VisitPlan& p : visits) {
+             if (!p.full || p.store >= 0) { continue; }
+             if (p.k_codes.p != nullptr) {
+@@ -905,6 +934,126 @@ struct Executor::Impl {
+ 
+     struct Call;
+ 
++    static constexpr int kSparkSlack = 64;
++
++    void plan_memory() {
++        const auto& km = options.kvmem;
++        memory_visits.assign(visits.size(), -1);
++        for (std::size_t v = 0; v < visits.size(); ++v) {
++            if (visits[v].full) { memory_visits[v] = int(memory_planes++); }
++        }
++        if (!memory_planes) { throw std::invalid_argument("Inkling KVMem needs full attention"); }
++        kvmem::KvMemStoreConfig cfg;
++        cfg.block_tokens   = kMemoryPage;
++        cfg.select_budget  = km.selected_tokens;
++        cfg.gen_budget     = km.reserve_tokens;
++        cfg.sink_blocks    = km.sink_blocks();
++        cfg.recent_blocks  = km.recent_blocks();
++        auto spill = km.disk_bytes ? std::make_shared<kvmem::SpillFile>(km.disk_path, km.disk_bytes)
++                                   : nullptr;
++        memory_storage = std::make_unique<kvmem::HostKvStorage>(km.host_bytes, std::move(spill));
++        for (std::uint32_t s = 0; s < options.sequences; ++s) {
++            memory.emplace_back(*memory_storage, cfg, memory_planes, kv_heads, query_heads,
++                                km.score_agg_max);
++        }
++        const auto page_bytes = memory.front().page_bytes();
++        if (km.host_bytes < page_bytes || (km.disk_bytes && km.disk_bytes < page_bytes)) {
++            throw std::invalid_argument("Inkling KVMem tier limits must fit one complete KV page");
++        }
++        const std::size_t rows = std::max<std::uint32_t>(options.prefill_chunk, 8U);
++        const std::size_t map_bytes = options.sequences * std::size_t(global_slots / kMemoryPage) *
++                                      sizeof(MemoryPageView);
++        d_memory_pages = DeviceBuffer(map_bytes);
++        d_memory_slots = DeviceBuffer(rows * sizeof(std::int32_t));
++        d_memory_last  = DeviceBuffer(rows * sizeof(std::int32_t));
++        memory_query.resize(std::size_t(memory_planes) * query_heads * kD);
++        d_memory_query = DeviceBuffer(options.sequences * memory_query.size() * sizeof(float));
++        kv_bytes += d_memory_pages.bytes + d_memory_slots.bytes + d_memory_last.bytes +
++                    d_memory_query.bytes;
++        h_memory_pages = std::make_unique<PinnedHostBuffer>(map_bytes + 2 * rows * sizeof(std::int32_t));
++        h_memory_payload = std::make_unique<PinnedHostBuffer>(page_bytes);
++        memory_staged = std::make_unique<CudaCompletionEvent>(device);
++    }
++
++    void transfer_memory_page(std::uint32_t sequence, std::uint32_t slot,
++                              std::span<std::byte> payload, bool to_host) {
++        for (std::size_t v = 0; v < visits.size(); ++v) {
++            const int plane = memory_visits[v];
++            if (plane < 0) { continue; }
++            const VisitPlan& visit = visits[v];
++            std::byte* host = payload.data() + std::size_t(plane) * kv_heads * kHeadPageBytes;
++            const auto copy = [&](const KvArea& area, std::size_t width) {
++                const std::size_t pitch = std::size_t(visit.slots) * width / kMemoryPage;
++                auto* gpu = static_cast<std::byte*>(area.p) +
++                            std::size_t(sequence) * kv_heads * pitch + slot * width;
++                const auto result = to_host
++                    ? cudaMemcpy2DAsync(host, kHeadPageBytes, gpu, pitch, width, kv_heads,
++                                       cudaMemcpyDeviceToHost, stream)
++                    : cudaMemcpy2DAsync(gpu, pitch, host, kHeadPageBytes, width, kv_heads,
++                                       cudaMemcpyHostToDevice, stream);
++                CUDA_CHECK(result);
++                host += width;
++            };
++            copy(visit.k_codes, kCodePageBytes);
++            copy(visit.k_scales, kScalePageBytes);
++            copy(visit.v_codes, kCodePageBytes);
++            copy(visit.v_scales, kScalePageBytes);
++        }
++        CUDA_CHECK(ninfer::wait_for_stream(stream));
++    }
++
++    void prepare_memory_rows(std::span<const std::int32_t> pos, std::span<const std::int32_t> seq,
++                             std::uint32_t single = 0, bool refresh = false) {
++        if (memory.empty()) { return; }
++        memory_staged->synchronize();
++        const std::size_t stride = global_slots / kMemoryPage;
++        auto* views = static_cast<MemoryPageView*>(h_memory_pages->data());
++        auto* slots = reinterpret_cast<std::int32_t*>(views + stride * options.sequences);
++        auto* last = slots + d_memory_slots.bytes / sizeof(std::int32_t);
++        auto* device_pages = static_cast<MemoryPageView*>(d_memory_pages.p);
++        constexpr auto int_bytes = sizeof(std::int32_t);
++        for (std::size_t i = 0, next = 0; i < pos.size(); i = next) {
++            const std::uint32_t s = seq.empty() ? single : std::uint32_t(seq[i]);
++            for (next = i + 1; next < pos.size() &&
++                 (seq.empty() || std::uint32_t(seq[next]) == s); ++next) {}
++            const auto begin = std::uint32_t(pos[i]), end = std::uint32_t(pos[next - 1] + 1);
++            KvmemHistory& history = memory[s];
++            std::span<const float> queries;
++            if (begin != 0 && history.needs_selection(begin, end, refresh)) {
++                const auto* q = static_cast<const float*>(d_memory_query.p) + s * memory_query.size();
++                CUDA_CHECK(cudaMemcpyAsync(memory_query.data(), q, memory_query.size() * sizeof(float),
++                                           cudaMemcpyDeviceToHost, stream));
++                CUDA_CHECK(ninfer::wait_for_stream(stream));
++                queries = memory_query;
++            }
++            const auto view = history.prepare(
++                begin, end, refresh, queries,
++                {static_cast<std::byte*>(h_memory_payload->data()), history.page_bytes()},
++                [&](auto slot, auto bytes) { transfer_memory_page(s, slot, bytes, true); },
++                [&](auto slot, auto bytes) { transfer_memory_page(s, slot, bytes, false); });
++            std::copy(view.begin(), view.end(), views + s * stride);
++            CUDA_CHECK(cudaMemcpyAsync(device_pages + s * stride, views + s * stride,
++                                       view.size() * sizeof(MemoryPageView), cudaMemcpyHostToDevice,
++                                       stream));
++            std::size_t rank = view.size() - 1;
++            for (std::size_t row = next; row-- > i;) {
++                while (view[rank].logical > pos[row]) { --rank; }
++                const int offset = pos[row] - view[rank].logical;
++                slots[row] = view[rank].physical + offset;
++                last[row] = int(rank * kMemoryPage) + offset;
++            }
++        }
++        CUDA_CHECK(cudaMemcpyAsync(d_memory_slots.p, slots, pos.size() * int_bytes,
++                                   cudaMemcpyHostToDevice, stream));
++        CUDA_CHECK(cudaMemcpyAsync(d_memory_last.p, last, pos.size() * int_bytes,
++                                   cudaMemcpyHostToDevice, stream));
++        memory_staged->record(stream);
++    }
++
++    int spark_history() const {
++        return int(options.kvmem.selected_tokens);
++    }
++
+     // A drafter layer's caches: a sliding layer's ring (the window and kR slots past it, like the
+     // target's) with its checkpoint, a full layer's every position.
+     [[nodiscard]] std::size_t spark_planned_bytes() const {
+@@ -913,7 +1062,8 @@ struct Executor::Impl {
+                                options.sequences;
+         std::size_t bytes = 0;
+         for (const bool full : dc.full_attention) {
+-            bytes += full ? std::size_t(round_up(options.max_context + 1, 256)) * kv
++            bytes += full ? (spark_history() ? std::size_t(spark_history() + kSparkSlack)
++                                             : std::size_t(global_slots)) * kv
+                           : (options.checkpoints ? 2 : 1) * std::size_t(ring) * kv;
+         }
+         bytes += (options.checkpoints ? 2 : 1) * std::size_t(options.sequences) * kR *
+@@ -990,8 +1140,9 @@ struct Executor::Impl {
+             l.context_key_norm = fp32(model, lw.context_key_norm, kD);
+             VisitPlan& c   = l.cache;
+             c.full         = dc.full_attention[i];
+-            c.slots        = c.full ? global_slots : ring;
+-            c.ring         = c.full ? 0 : ring;
++            c.slots        = c.full ? (spark_history() ? spark_history() + kSparkSlack
++                                                       : global_slots) : ring;
++            c.ring         = c.full && !spark_history() ? 0 : c.slots;
+             c.head_stride  = std::int64_t(c.slots) * kD;
+             c.seq_stride   = c.head_stride * kv_heads;
+             for (KvArea* area : {&c.k, &c.v}) {
+@@ -1081,7 +1232,8 @@ struct Executor::Impl {
+             ra.x           = kv;
+             ra.stride      = 2 * kvd;
+             ra.heads       = kv_heads;
+-            ra.begin       = layer.cache.full ? 0 : std::max(0, n - d.window);
++            const int history = layer.cache.full ? spark_history() : d.window;
++            ra.begin       = history ? std::max(0, n - history) : 0;
+             ra.end         = n;
+             ra.norm        = layer.context_key_norm;
+             ra.eps         = dc.rms_norm_eps;
+@@ -1162,7 +1314,8 @@ struct Executor::Impl {
+             aa.seq_stride  = l.cache.seq_stride;
+             aa.head_stride = l.cache.head_stride;
+             aa.ring        = l.cache.ring;
+-            aa.window      = l.cache.full ? 0 : d.window + b;
++            aa.window      = l.cache.full ? (spark_history() ? spark_history() + b : 0)
++                                          : d.window + b;
+             aa.query_heads = query_heads;
+             aa.kv_heads    = kv_heads;
+             aa.scale       = 1.0f / std::sqrt(float(kD));
+@@ -2404,6 +2557,8 @@ struct Executor::Impl {
+         keep.kv_heads = kv_heads;
+         kernels::KvArgs ka;
+         ka.rows        = c.rows;
++        const bool managed = vp.full && memory_storage != nullptr;
++        if (managed) { ka.rows.kv_slots = static_cast<const std::int32_t*>(d_memory_slots.p); }
+         ka.kv          = kv;
+         ka.kv_stride   = 2 * kvd;
+         ka.k_taps      = taps;
+@@ -2453,6 +2608,12 @@ struct Executor::Impl {
+             ka.ring        = kvp.ring;
+         }
+         kernels::attention_inputs(qa, ka, stream);
++        if (managed) {
++            kernels::capture_memory_query(
++                c.rows, q, q_floats,
++                static_cast<float*>(d_memory_query.p) + memory_visits[v] * q_floats,
++                int(memory_query.size()), stream);
++        }
+         if (quantized && kvfmt.staged()) {
+             for (const auto& [src, plane] :
+                  {std::pair{ka.k_cache, k_view}, std::pair{ka.v_cache, v_view}}) {
+@@ -2482,6 +2643,11 @@ struct Executor::Impl {
+         {
+             kernels::AttentionArgs aa;
+             aa.rows        = c.rows;
++            if (managed) {
++                aa.pages = static_cast<const MemoryPageView*>(d_memory_pages.p);
++                aa.page_stride = global_slots / kMemoryPage;
++                aa.key_last = static_cast<const std::int32_t*>(d_memory_last.p);
++            }
+             aa.q           = q;
+             aa.r           = r;
+             aa.sinks       = sinks;
+@@ -2830,7 +2996,8 @@ struct Executor::Impl {
+ 
+     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                  std::uint32_t logit_rows, std::span<const std::uint32_t> branches = {},
+-                 std::uint32_t shared = 0, std::span<const ImageRows> images = {}) {
++                 std::uint32_t shared = 0, std::span<const ImageRows> images = {},
++                 bool query_probe = false) {
+         const int t = int(tokens.size());
+         if (sequence >= options.sequences || t <= 0 || std::uint32_t(t) > options.prefill_chunk ||
+             logit_rows > std::min<std::uint32_t>(t, kMaxLogitRows) ||
+@@ -2838,6 +3005,9 @@ struct Executor::Impl {
+             throw std::invalid_argument("inkling2 forward: invalid call");
+         }
+         const bool branching = !branches.empty();
++        if (memory_storage && branching) {
++            throw std::invalid_argument("Inkling KVMem does not support branched readout");
++        }
+         if (branching && (logit_rows != branches.size() || shared >= std::uint32_t(t) ||
+                           std::accumulate(branches.begin(), branches.end(), std::uint64_t{0}) !=
+                               std::uint64_t(t) - shared ||
+@@ -2849,10 +3019,17 @@ struct Executor::Impl {
+         }
+         check_images(images, t);
+         const std::uint32_t first = positions[sequence];
+-        if (first + std::uint32_t(t) > options.max_context) {
++        const std::uint32_t end = first + std::uint32_t(t);
++        if (end > options.max_context) {
+             throw std::invalid_argument("inkling2 forward: context capacity exceeded");
+         }
+-        back(sequence, first + std::uint32_t(t));
++        if (!query_probe && memory_storage && logit_rows &&
++            memory[sequence].needs_selection(first, end, true)) {
++            // First evaluate fresh Q over the current window. Neither the local-state rings
++            // nor the logical frontier advance. The same rows are then evaluated with recall.
++            forward(sequence, tokens, 0, {}, 0, images, true);
++        }
++        back(sequence, end);
+         std::vector<std::int32_t> pos(t), starts;
+         for (int i = 0; i < t; ++i) { pos[i] = std::int32_t(first) + i; }
+         if (branching) {
+@@ -2864,6 +3041,7 @@ struct Executor::Impl {
+                 }
+             }
+         }
++        prepare_memory_rows(pos, {}, sequence, logit_rows > 0);
+         stage(tokens, pos, {}, starts);
+         workspace->reset();
+         auto scope = workspace->scope();
+@@ -2874,7 +3052,7 @@ struct Executor::Impl {
+         c.chunk    = true;
+         c.sequence = sequence;
+         c.first    = int(first);
+-        c.kept     = branching ? int(shared) : t;
++        c.kept     = query_probe ? 0 : (branching ? int(shared) : t);
+         c.rows.positions = static_cast<const std::int32_t*>(d_positions.p);
+         c.rows.sequence  = int(sequence);
+         c.rows.tokens    = t;
+@@ -2888,6 +3066,7 @@ struct Executor::Impl {
+         c.plane = std::int64_t(t) * hidden;
+         c.spark_rows = c.kept;
+         run_with_taps(c, images, tap_first, tap_rows);
++        if (query_probe) { return; }
+         if (tap_rows > 0) {
+             spine->commit(spine->lane(sequence), first + std::uint32_t(tap_first), 0,
+                           std::uint32_t(tap_rows), stream);
+@@ -2916,8 +3095,9 @@ struct Executor::Impl {
+                             int(logit_rows), 0);
+             }
+         }
+-        positions[sequence]  = first + std::uint32_t(t);
+-        ring_floor[sequence] = first + std::uint32_t(t);
++        positions[sequence]  = end;
++        ring_floor[sequence] = end;
++        if (memory_storage) { memory[sequence].commit(positions[sequence]); }
+     }
+ 
+     // run() with the DSpine drafter's taps of rows [tap_first, tap_first + tap_rows): each
+@@ -3048,9 +3228,13 @@ struct Executor::Impl {
+             seq[i] = std::int32_t(sequences[i]);
+         }
+         for (int i = 0; i < b; ++i) { back(sequences[i], positions[sequences[i]] + 1); }
++        prepare_memory_rows(pos, seq);
+         stage(tokens, pos, seq);
+         run_graph(std::uint32_t(b), [&] { decode_body(b, true); });
+-        for (int i = 0; i < b; ++i) { positions[sequences[i]] += 1; }
++        for (const auto s : sequences) {
++            ++positions[s];
++            if (memory_storage) { memory[s].commit(positions[s]); }
++        }
+     }
+ 
+     // ---- Speculative rounds ----------------------------------------------------------------------
+@@ -3091,6 +3275,7 @@ struct Executor::Impl {
+             }
+         }
+         for (int j = 0; j < n; ++j) { back(sequences[j], positions[sequences[j]] + row_widths[j]); }
++        prepare_memory_rows(pos, seq);
+         stage(tokens, pos, seq);
+         // A full visit's attention reads each key tile once for up to four rows of a sequence.
+         run_graph(16 + std::uint32_t(rows),
+@@ -3114,6 +3299,7 @@ struct Executor::Impl {
+                 spine->commit(spine->lane(s), positions[s], std::uint32_t(column), kept[j], stream);
+             }
+             positions[s] += kept[j];
++            if (memory_storage) { memory[s].commit(positions[s]); }
+         }
+         verify_widths.clear();
+     }
+@@ -3164,7 +3350,11 @@ struct Executor::Impl {
+             std::vector<float> confidence(options.draft_tokens);
+             for (int pass = 0; pass < 2; ++pass) { spark_draft(0, 2, drafts, confidence); }
+         }
+-        positions[0] = 0;
++        const auto warm_reset = [&](std::uint32_t s) {
++            if (memory_storage) { reset(s); }
++            else { positions[s] = 0; }
++        };
++        warm_reset(0);
+         std::vector<std::uint32_t> sequences;
+         std::vector<std::int32_t> tokens;
+         for (std::uint32_t b = 1; b <= std::min<std::uint32_t>(options.sequences, 8); ++b) {
+@@ -3172,7 +3362,7 @@ struct Executor::Impl {
+             tokens.push_back(2);
+             for (int pass = 0; pass < 2; ++pass) {
+                 decode(sequences, tokens);
+-                for (const std::uint32_t s : sequences) { positions[s] = 0; }
++                for (const std::uint32_t s : sequences) { warm_reset(s); }
+             }
+         }
+         if (options.draft_tokens > 0) {
+@@ -3182,7 +3372,7 @@ struct Executor::Impl {
+                 verify({&s, 1}, row);
+                 const std::uint32_t one = 1;
+                 commit({&s, 1}, {&one, 1});
+-                positions[0] = 0;
++                warm_reset(0);
+             }
+         }
+         CUDA_CHECK(ninfer::wait_for_stream(stream));
+@@ -3384,9 +3574,20 @@ struct Executor::Impl {
+         if (tokens > at || at - tokens < ring_floor[sequence] || std::int64_t(tokens) > slack) {
+             return false;
+         }
++        if (memory_storage) {
++            if (!memory[sequence].can_rewind(at - tokens)) { return false; }
++            memory[sequence].rewind(at - tokens);
++        }
+         positions[sequence] = at - tokens;
+         return true;
+     }
++
++    void reset(std::uint32_t sequence) {
++        positions.at(sequence) = 0;
++        if (memory_storage) { memory.at(sequence).reset(); }
++        ring_floor.at(sequence) = 0;
++        release(sequence);
++    }
+ };
+ 
+ Executor::Executor(const Model& model, DeviceContext& device, ExecutorOptions options)
+@@ -3396,6 +3597,36 @@ Executor::~Executor() = default;
+ 
+ const ExecutorOptions& Executor::options() const noexcept { return impl_->options; }
+ 
++KvmemMemorySummary Executor::kvmem_summary() const {
++    KvmemMemorySummary out;
++    if (!impl_->memory_storage) { return out; }
++    const auto& opts = impl_->options.kvmem;
++    const auto& storage = *impl_->memory_storage;
++    out.enabled = true;
++    out.selected_tokens = opts.selected_tokens;
++    out.reserve_tokens = opts.reserve_tokens;
++    out.host_payload_budget_bytes = storage.capacity_bytes();
++    out.host_payload_bytes = storage.charged_bytes();
++    out.disk_payload_budget_bytes = storage.disk_capacity_bytes();
++    out.disk_payload_bytes = storage.disk_bytes();
++    out.transfer_staging_bytes = impl_->memory.front().page_bytes();
++    const auto disk = storage.io_stats();
++    out.disk_read_bytes = disk.read_bytes;
++    out.disk_written_bytes = disk.written_bytes;
++    out.disk_hits = disk.reads;
++    out.disk_writes = disk.writes;
++    out.disk_errors = disk.errors;
++    for (const auto& lane : impl_->memory) {
++        out.active_sessions += lane.frontier() != 0;
++        out.evaluated_tokens += lane.frontier();
++        out.statistics_bytes += lane.statistics_bytes();
++        out.resident_pages += lane.resident_pages();
++        out.history_spilled_bytes += lane.captured_bytes();
++        out.history_restored_bytes += lane.restored_bytes();
++    }
++    return out;
++}
++
+ ExecutorMemory Executor::memory() const noexcept {
+     return ExecutorMemory{.kv_bytes        = impl_->kv_bytes,
+                           .kv_backed_bytes = impl_->kv_backed.load(std::memory_order_relaxed),
+@@ -3427,9 +3658,7 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
+ }
+ 
+ void Executor::reset(std::uint32_t sequence) {
+-    impl_->positions.at(sequence)  = 0;
+-    impl_->ring_floor.at(sequence) = 0;
+-    impl_->release(sequence);
++    impl_->reset(sequence);
+ }
+ 
+ std::uint32_t Executor::position(std::uint32_t sequence) const {
+diff --git a/src/models/inkling2/executor.h b/src/models/inkling2/executor.h
+index ef03232d529ecaad0c9bba05de5f3a2a091d19b4..1c3b689f2769f7dc0d9a28fa8db3a214651da468 100644
+--- a/src/models/inkling2/executor.h
++++ b/src/models/inkling2/executor.h
+@@ -34,7 +34,9 @@
+ #include "models/expert_profile.h"
+ #include "models/inkling2/kv_format.h"
+ #include "models/inkling2/model.h"
++#include "ninfer/engine_options.h"
+ #include "ninfer/model_enums.h"
++#include "ninfer/observability/resources.h"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -54,6 +56,7 @@ struct InsufficientMemory : std::runtime_error {
+ };
+ 
+ struct ExecutorOptions {
++    KvmemOptions kvmem;
+     std::uint32_t max_context   = 32768;
+     std::uint32_t prefill_chunk = 2048; // prompt tokens per forward()
+     std::uint32_t sequences     = 1;
+@@ -148,6 +151,7 @@ public:
+     Executor& operator=(const Executor&) = delete;
+ 
+     [[nodiscard]] const ExecutorOptions& options() const noexcept;
++    [[nodiscard]] KvmemMemorySummary kvmem_summary() const;
+     [[nodiscard]] ExecutorMemory memory() const noexcept;
+     // Logit rows of a column: the unpadded vocabulary.
+     [[nodiscard]] std::uint32_t vocab() const noexcept;
+diff --git a/src/models/inkling2/kernels.cu b/src/models/inkling2/kernels.cu
+index 9d3e9da3b13cbe7d5d04ff4ea3e329969d48ca95..c47813c5ed88d6915b0f58b4275fff55a3854718 100644
+--- a/src/models/inkling2/kernels.cu
++++ b/src/models/inkling2/kernels.cu
+@@ -817,12 +817,31 @@ __device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+     return v[0] + __shfl_xor_sync(0xFFFFFFFFu, v[0], 1);
+ }
+ 
+-// Whether row t sees the key at physical position `key`, and its distance.
++__device__ __forceinline__ int key_logical(const AttentionArgs& a, int sequence, int key) {
++    return a.pages ? a.pages[sequence * a.page_stride + key / kMemoryPage].logical +
++                         key % kMemoryPage : key;
++}
++
++__device__ __forceinline__ int key_slot(const AttentionArgs& a, int sequence, int key) {
++    if (a.pages) {
++        return a.pages[sequence * a.page_stride + key / kMemoryPage].physical + key % kMemoryPage;
++    }
++    return a.ring != 0 ? key % a.ring : key;
++}
++
++__device__ __forceinline__ int last_key(const AttentionArgs& a, int row) {
++    return a.key_last ? a.key_last[row] : physical(a.rows, row);
++}
++
++// Whether row t sees the key at compact position `key`, and its logical distance.
+ __device__ __forceinline__ bool sees(const AttentionArgs& a, int t, int key, int& distance) {
+     const Rows& r = a.rows;
+     const int position = r.positions[t];
+     int logical        = key;
+-    if (r.chunk && key >= r.first) {
++    if (a.pages) {
++        if (key > last_key(a, t)) { return false; }
++        logical = key_logical(a, row_sequence(r, t), key);
++    } else if (r.chunk && key >= r.first) {
+         const int row = key - r.first;
+         if (row > t) { return false; }
+         if (r.starts != nullptr && row >= r.shared && r.starts[row] != r.starts[t]) { return false; }
+@@ -846,7 +865,7 @@ __device__ __forceinline__ void key_range(const AttentionArgs& a, int t0, int t1
+     for (int t = t0; t < t1; ++t) {
+         const int position = a.rows.positions[t];
+         lo = min(lo, a.window != 0 ? max(0, position - a.window + 1) : 0);
+-        hi = max(hi, physical(a.rows, t));
++        hi = max(hi, last_key(a, t));
+     }
+ }
+ 
+@@ -862,7 +881,18 @@ __device__ __forceinline__ int far_end(const AttentionArgs& a, int g) {
+     int p       = t < a.rows.tokens ? a.rows.positions[t] : INT_MAX;
+ #pragma unroll
+     for (int o = 16; o > 0; o >>= 1) { p = min(p, __shfl_xor_sync(0xFFFFFFFFu, p, o)); }
+-    const int end = min(a.rows.first, p - a.extent + 1);
++    int end = min(a.rows.first, p - a.extent + 1);
++    if (a.pages) {
++        // A tile is in the far field only if all of its original positions are far.
++        const int sequence = row_sequence(a.rows, g);
++        int lo = 0, hi = last_key(a, g) + 1;
++        while (lo < hi) {
++            const int mid = lo + (hi - lo) / 2;
++            if (key_logical(a, sequence, mid) <= p - a.extent) { lo = mid + 1; }
++            else { hi = mid; }
++        }
++        end = lo;
++    }
+     return end <= 0 ? 0 : end / kFarKeys * kFarKeys;
+ }
+ 
+@@ -992,7 +1022,7 @@ __global__ void __launch_bounds__(kRows == 1 ? 128 * kMaxRowGroup : 256)
+             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
+             if (r < count) {
+                 const int p    = tile + r;
+-                const int slot = a.ring != 0 ? p % a.ring : p;
++                const int slot = key_slot(a, sequence, p);
+                 if (plane.coding != KvCoding::F16) {
+                     const std::int64_t codes_row =
+                         std::int64_t(sequence) * plane.code_seq +
+@@ -1238,7 +1268,7 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
+             const int rest   = w % (kFarKeys * (kD / 8));
+             const int r = rest / (kD / 8), c = rest % (kD / 8);
+             const int p    = tile * kFarKeys + r;
+-            const int slot = a.ring != 0 ? p % a.ring : p;
++            const int slot = key_slot(a, sequence, p);
+             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
+             if (plane.coding != KvCoding::F16) {
+                 const std::int64_t codes_row = std::int64_t(sequence) * plane.code_seq +
+@@ -1447,7 +1477,7 @@ __device__ __forceinline__ void near_range(const AttentionArgs& a, int g, int fr
+     const int p0   = a.rows.positions[g];
+     const int p    = in ? a.rows.positions[t] : p0 + lane;
+     int l = in ? (a.window != 0 ? max(0, p - a.window + 1) : 0) : INT_MAX;
+-    int h = in ? physical(a.rows, t) : 0;
++    int h = in ? last_key(a, t) : 0;
+ #pragma unroll
+     for (int o = 16; o > 0; o >>= 1) {
+         l = min(l, __shfl_xor_sync(0xFFFFFFFFu, l, o));
+@@ -1497,7 +1527,7 @@ __global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArg
+             const int r = rest / (kD / 8), c = rest % (kD / 8);
+             const int p = k0 + r;
+             if (p > hi) { continue; } // past the group's keys: zeros, never unwritten slots
+-            const int slot = a.ring != 0 ? p % a.ring : p;
++            const int slot = key_slot(a, sequence, p);
+             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
+             if (plane.coding != KvCoding::F16) {
+                 const std::int64_t codes_row = std::int64_t(sequence) * plane.code_seq +
+@@ -1530,12 +1560,15 @@ __global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArg
+                 plane.coding != KvCoding::F16 ? chunk_decode(plane, words[i]) : words[i];
+         }
+         const Rows& rows = a.rows;
+-        const int l0 = k0 >= rows.first ? rows.positions[k0 - rows.first] : k0;
++        const int l0 = a.pages ? key_logical(a, sequence, k0)
++                               : (k0 >= rows.first ? rows.positions[k0 - rows.first] : k0);
+         if (warp == 0) {
+             const int k = k0 + lane;
+             int logical = INT_MAX, row = -1, start = -1;
+             if (k <= hi) {
+-                if (k >= rows.first) {
++                if (a.pages) {
++                    logical = key_logical(a, sequence, k);
++                } else if (k >= rows.first) {
+                     row     = k - rows.first;
+                     logical = rows.positions[row];
+                     if (rows.starts != nullptr && row >= rows.shared) { start = rows.starts[row]; }
+@@ -2072,7 +2105,7 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
+             const int p = p0 + gid + 8 * i;
+             if (p >= lo && p < hi) {
+                 const std::uint8_t *codes = nullptr, *scales = nullptr;
+-                key_row<KC>(a.k_plane, a.k_cache, base, kc0, ks0, a.ring != 0 ? p % a.ring : p,
++                key_row<KC>(a.k_plane, a.k_cache, base, kc0, ks0, key_slot(a, sequence, p),
+                             codes, scales);
+                 KR::load(codes, 4 * tid4, c.k[i]);
+                 c.ks[i] = KR::scale(scales, 4 * tid4);
+@@ -2083,7 +2116,7 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
+             const int p = p0 + 2 * tid4 + (i & 1) + 8 * (i >> 1);
+             if (p >= lo && p < hi) {
+                 const std::uint8_t *codes = nullptr, *scales = nullptr;
+-                key_row<VC>(a.v_plane, a.v_cache, base, vc0, vs0, a.ring != 0 ? p % a.ring : p,
++                key_row<VC>(a.v_plane, a.v_cache, base, vc0, vs0, key_slot(a, sequence, p),
+                             codes, scales);
+                 VR::load(codes, 2 * gid, c.v[i]);
+                 c.vs[i] = VR::scale(scales, 2 * gid);
+@@ -3314,6 +3347,25 @@ void attention_inputs(const QueryArgs& q, const KvArgs& kv, cudaStream_t stream)
+     check_launch("attention_inputs");
+ }
+ 
++__global__ void memory_query_kernel(Rows rows, const float* q, int width, float* captured,
++                                    int seq_stride) {
++    const int row = int(blockIdx.x);
++    const int sequence = row_sequence(rows, row);
++    if (rows.chunk ? row != rows.tokens - 1
++                   : row != 0 && row_sequence(rows, row - 1) == sequence) {
++        return;
++    }
++    for (int i = threadIdx.x; i < width; i += blockDim.x) {
++        captured[std::int64_t(sequence) * seq_stride + i] = q[std::int64_t(row) * width + i];
++    }
++}
++
++void capture_memory_query(const Rows& rows, const float* q, int width, float* captured,
++                          int seq_stride, cudaStream_t stream) {
++    memory_query_kernel<<<rows.tokens, 256, 0, stream>>>(rows, q, width, captured, seq_stride);
++    check_launch("managed query capture");
++}
++
+ std::size_t attention_workspace_floats(int rows, int query_heads, int splits) {
+     const std::size_t n = std::size_t(rows) * query_heads * splits;
+     return n * kD + 2 * n;
+diff --git a/src/models/inkling2/kernels.h b/src/models/inkling2/kernels.h
+index cb8c2e73de8647215576af15cccd650a0f368099..29e04150da842c32d29d4ae290119d3e3812cd9d 100644
+--- a/src/models/inkling2/kernels.h
++++ b/src/models/inkling2/kernels.h
+@@ -25,6 +25,7 @@
+ #include <cstdint>
+ 
+ #include "models/inkling2/kv_format.h"
++#include "models/inkling2/kvmem_page.h"
+ 
+ namespace ninfer::models::inkling2::kernels {
+ 
+@@ -45,6 +46,7 @@ struct Rows {
+     int first    = 0;
+     int shared   = 0;
+     const std::int32_t* starts = nullptr; // [T], branches; null: none
++    const std::int32_t* kv_slots = nullptr; // [T], explicit managed full-attention write slots
+ };
+ 
+ // One convolution site's history ring: channel 0 of slot 0 of sequence 0, `seq_stride` floats
+@@ -147,7 +149,7 @@ __device__ __forceinline__ int row_sequence(const Rows& r, int t) {
+ }
+ 
+ __device__ __forceinline__ int physical(const Rows& r, int t) {
+-    return r.chunk ? r.first + t : r.positions[t];
++    return r.kv_slots ? r.kv_slots[t] : (r.chunk ? r.first + t : r.positions[t]);
+ }
+ 
+ // Q and the relative feature of each row from the [Q; gate; relative] product (FP32 rows
+@@ -240,6 +242,10 @@ struct AttentionArgs {
+     KvPlaneView k_plane, v_plane;
+     std::int64_t seq_stride = 0, head_stride = 0;
+     int ring = 0, window = 0;
++    // Full managed attention scans a sorted view, with a causal upper bound per query row.
++    const MemoryPageView* pages = nullptr;
++    int page_stride = 0;
++    const std::int32_t* key_last = nullptr;
+     int query_heads = 0, kv_heads = 0;
+     float scale = 1.0f;
+     int splits  = 1;
+@@ -261,6 +267,8 @@ struct AttentionArgs {
+ };
+ [[nodiscard]] std::size_t attention_workspace_floats(int rows, int query_heads, int splits);
+ void attention(const AttentionArgs& args, cudaStream_t stream);
++void capture_memory_query(const Rows& rows, const float* q, int width, float* captured,
++                          int seq_stride, cudaStream_t stream);
+ 
+ // The residual update of a product y (FP32 rows [T][hidden]; or a MoE's output, the 2^-32
+ // fixed-point sums `fixed` [T][hidden] or its pairs' FP32 rows [T * top_k][hidden] weighted by
+diff --git a/src/models/inkling2/kvmem_history.cpp b/src/models/inkling2/kvmem_history.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..399b157718ea94d510aaf5b4e62069ed246f8906
+--- /dev/null
++++ b/src/models/inkling2/kvmem_history.cpp
+@@ -0,0 +1,213 @@
++#include "models/inkling2/kvmem_history.h"
++
++#include "kvmem/mean_key_retrieval.hpp"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <numeric>
++#include <stdexcept>
++
++namespace ninfer::models::inkling2 {
++namespace {
++
++std::uint32_t page_count(std::uint32_t tokens) {
++    return tokens / kMemoryPage + (tokens % kMemoryPage != 0);
++}
++
++// MXFP8 stores E4M3 codes and one unsigned exponent per 32 dimensions.
++// This decode only feeds Mean-K; the bytes archived/restored are untouched.
++const std::array<float, 256> e4m3 = [] {
++    std::array<float, 256> table{};
++    for (unsigned code = 0; code < table.size(); ++code) {
++        const int exp = int((code >> 3) & 15);
++        const int mantissa = int(code & 7);
++        const float value = std::ldexp(float(exp ? 8 + mantissa : mantissa), exp ? exp - 10 : -9);
++        table[code] = (code & 128) ? -value : value;
++    }
++    return table;
++}();
++
++const std::array<float, 256> ue8m0 = [] {
++    std::array<float, 256> table{};
++    for (unsigned i = 0; i < 255; ++i) { table[i] = std::ldexp(1.0F, int(i) - 127); }
++    return table;
++}();
++
++kvmem::RawKvStoreConfig key_config(std::uint32_t visits, std::uint32_t heads) {
++    kvmem::RawKvStoreConfig cfg;
++    cfg.n_layer = visits;
++    cfg.n_embd_k = heads * 128;
++    cfg.n_embd_v = heads * 128;
++    cfg.block_tokens = kMemoryPage;
++    return cfg;
++}
++
++} // namespace
++
++KvmemHistory::KvmemHistory(kvmem::HostKvStorage& storage, kvmem::KvMemStoreConfig options,
++                           std::uint32_t visits, std::uint32_t kv_heads,
++                           std::uint32_t query_heads, bool max_score)
++    : storage_(storage), selector_(options), keys_(key_config(visits, kv_heads)),
++      visits_(visits), kv_heads_(kv_heads), query_heads_(query_heads), max_score_(max_score),
++      occupied_((options.select_budget + options.gen_budget) / kMemoryPage),
++      key_sum_(std::size_t(kv_heads) * 128) {}
++
++void KvmemHistory::archive(std::uint32_t id, std::span<std::byte> staging,
++                           const PageCopy& capture) {
++    Page& page = pages_.at(id);
++    if (page.record) { return; }
++    if (page.slot < 0 || id >= frontier() / kMemoryPage) {
++        throw std::logic_error("Inkling KVMem cannot archive an incomplete page");
++    }
++    capture(std::uint32_t(page.slot), staging);
++    auto record = storage_.allocate(staging.size(), staging.data());
++    record.seal();
++    for (std::uint32_t visit = 0; visit < visits_; ++visit) {
++        std::fill(key_sum_.begin(), key_sum_.end(), 0.0F);
++        for (std::uint32_t head = 0; head < kv_heads_; ++head) {
++            const auto* codes = reinterpret_cast<const std::uint8_t*>(staging.data()) +
++                                (std::size_t(visit) * kv_heads_ + head) * kHeadPageBytes;
++            const auto* scales = codes + kCodePageBytes;
++            float* sum = key_sum_.data() + head * 128;
++            for (std::uint32_t token = 0; token < kMemoryPage; ++token) {
++                for (int group = 0; group < 4; ++group) {
++                    const float scale = ue8m0[scales[token * 4 + group]];
++                    for (int dim = group * 32; dim < (group + 1) * 32; ++dim) {
++                        sum[dim] += scale * e4m3[codes[token * 128 + dim]];
++                    }
++                }
++            }
++        }
++        keys_.write_layer_mean_sum(id * kMemoryPage, kMemoryPage, visit, key_sum_.data());
++    }
++    page.record = std::move(record);
++    captured_ += staging.size();
++}
++
++void KvmemHistory::release_page(std::size_t id) {
++    int& slot = pages_[id].slot;
++    if (slot < 0) { return; }
++    occupied_[std::size_t(slot)] = false;
++    slot = -1;
++    --resident_;
++}
++
++bool KvmemHistory::needs_selection(std::uint32_t begin, std::uint32_t end,
++                                    bool refresh) const {
++    const std::uint32_t committed = page_count(begin);
++    std::uint32_t resident = resident_;
++    for (std::size_t id = committed; id < pages_.size(); ++id) {
++        resident -= pages_[id].slot >= 0;
++    }
++    return resident + page_count(end) - committed > occupied_.size() ||
++           (refresh && committed > selector_.budget_blocks() && resident < committed);
++}
++
++std::vector<MemoryPageView> KvmemHistory::prepare(std::uint32_t begin, std::uint32_t end,
++                                                bool refresh, std::span<const float> queries,
++                                                std::span<std::byte> staging,
++                                                const PageCopy& capture, const PageCopy& restore) {
++    if (begin != frontier() || end <= begin || staging.size() != page_bytes() ||
++        (!queries.empty() && queries.size() != std::size_t(visits_) * query_heads_ * 128)) {
++        throw std::invalid_argument("Inkling KVMem invalid append");
++    }
++    const std::uint32_t committed = page_count(begin);
++    const std::uint32_t needed = page_count(end);
++    const std::uint32_t complete = begin / kMemoryPage;
++    const bool select = needs_selection(begin, end, refresh);
++    // Drop slots allocated only for a previous, rejected verification suffix.
++    for (std::size_t id = committed; id < pages_.size(); ++id) { release_page(id); }
++    pages_.resize(needed);
++
++    const auto& cfg = selector_.config();
++    const auto budget = cfg.select_budget / kMemoryPage;
++    if (select) {
++        for (std::uint32_t id = 0; id < complete; ++id) {
++            if (pages_[id].slot >= 0) { archive(id, staging, capture); }
++            if (!pages_[id].record) {
++                throw std::logic_error("Inkling KVMem missing committed history");
++            }
++        }
++        statistics_bytes_ = keys_.allocated_bytes();
++        std::vector<std::uint32_t> candidates(committed), mandatory;
++        std::iota(candidates.begin(), candidates.end(), 0U);
++        for (std::uint32_t id = 0; id < committed; ++id) {
++            if (id < cfg.sink_blocks || committed - id <= cfg.recent_blocks) {
++                mandatory.push_back(id);
++            }
++        }
++        std::vector<double> scores(committed);
++        if (!queries.empty() && complete != 0) {
++            const std::vector<std::uint32_t> counts(visits_, 1);
++            auto mean = kvmem::mean_key_retrieval_scores(keys_, complete, {
++                queries.data(), counts.data(), visits_, 128, query_heads_, kv_heads_,
++                max_score_ ? kvmem::GqaScoreAggregation::Max : kvmem::GqaScoreAggregation::Mean});
++            std::copy(mean.begin(), mean.end(), scores.begin());
++        }
++        const auto keep = selector_.pick_scored_blocks(candidates, scores, mandatory, budget, true);
++        if (keep.size() + needed - committed > occupied_.size()) {
++            throw std::logic_error("Inkling KVMem selection leaves insufficient append room");
++        }
++        for (std::uint32_t id = 0; id < committed; ++id) {
++            if (!std::binary_search(keep.begin(), keep.end(), id)) { release_page(id); }
++        }
++        for (const auto id : keep) {
++            if (pages_[id].slot >= 0) { continue; }
++            const auto it = std::find(occupied_.begin(), occupied_.end(), false);
++            const auto slot = std::uint32_t(it - occupied_.begin());
++            pages_[id].record.read(0, staging.data(), staging.size());
++            restore(slot, staging);
++            pages_[id].slot = int(slot);
++            *it = true;
++            ++resident_;
++            restored_ += staging.size();
++        }
++    }
++    for (std::uint32_t id = committed; id < needed; ++id) {
++        const auto it = std::find(occupied_.begin(), occupied_.end(), false);
++        if (it == occupied_.end()) { throw std::logic_error("Inkling KVMem full append pool"); }
++        pages_[id].slot = int(it - occupied_.begin());
++        *it = true;
++        ++resident_;
++    }
++    std::vector<MemoryPageView> view;
++    view.reserve(resident_);
++    for (std::uint32_t id = 0; id < needed; ++id) {
++        if (pages_[id].slot >= 0) {
++            view.push_back({int(id * kMemoryPage), pages_[id].slot * int(kMemoryPage)});
++        }
++    }
++    prepared_end_ = end;
++    return view;
++}
++
++void KvmemHistory::commit(std::uint32_t end) {
++    if (end < frontier() || end > prepared_end_) {
++        throw std::logic_error("Inkling KVMem commit beyond prepared append");
++    }
++    selector_.register_append(end - frontier());
++}
++
++bool KvmemHistory::can_rewind(std::uint32_t end) const {
++    return end <= frontier() &&
++           (end == 0 || pages_[(end - 1) / kMemoryPage].slot >= 0);
++}
++
++void KvmemHistory::rewind(std::uint32_t end) {
++    if (!can_rewind(end)) { throw std::logic_error("Inkling KVMem rewind has no resident tail"); }
++    const auto count = page_count(end);
++    for (std::size_t id = count; id < pages_.size(); ++id) { release_page(id); }
++    pages_.resize(count);
++    if (end % kMemoryPage != 0) { pages_.back().record = {}; }
++    selector_.truncate_to(end);
++    keys_.truncate_to(end / kMemoryPage * kMemoryPage);
++    statistics_bytes_ = keys_.allocated_bytes();
++    prepared_end_ = end;
++}
++
++void KvmemHistory::reset() {
++    rewind(0);
++}
++
++} // namespace ninfer::models::inkling2
+diff --git a/src/models/inkling2/kvmem_history.h b/src/models/inkling2/kvmem_history.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..588e2b49ac4f55321b1b702b0964d6c3e7e26120
+--- /dev/null
++++ b/src/models/inkling2/kvmem_history.h
+@@ -0,0 +1,68 @@
++#pragma once
++
++#include "kvmem/host_kv_storage.hpp"
++#include "kvmem/kvmem_store.hpp"
++#include "kvmem/raw_kv_store.hpp"
++#include "models/inkling2/kvmem_page.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <span>
++#include <vector>
++
++namespace ninfer::models::inkling2 {
++
++// One execution visit's native MXFP8 bytes per head in a Host record, in this order.
++inline constexpr std::size_t kCodePageBytes = kMemoryPage * 128;
++inline constexpr std::size_t kScalePageBytes = kMemoryPage * 4;
++inline constexpr std::size_t kHeadPageBytes = 2 * (kCodePageBytes + kScalePageBytes);
++
++// The CUDA executor owns the physical buffers and performs copies on its stream.
++// A history owns the immutable Host/SSD versions and the logical-to-physical map.
++class KvmemHistory {
++public:
++    using PageCopy = std::function<void(std::uint32_t slot, std::span<std::byte> bytes)>;
++
++    KvmemHistory(kvmem::HostKvStorage& storage, kvmem::KvMemStoreConfig options,
++                 std::uint32_t visits, std::uint32_t kv_heads, std::uint32_t query_heads,
++                 bool max_score);
++    std::vector<MemoryPageView> prepare(std::uint32_t begin, std::uint32_t end, bool refresh,
++                                        std::span<const float> queries,
++                                        std::span<std::byte> staging,
++                                        const PageCopy& capture, const PageCopy& restore);
++    void commit(std::uint32_t end);
++    bool can_rewind(std::uint32_t end) const;
++    void rewind(std::uint32_t end);
++    void reset();
++    bool needs_selection(std::uint32_t begin, std::uint32_t end, bool refresh) const;
++
++    [[nodiscard]] std::uint32_t frontier() const noexcept { return selector_.total_tokens(); }
++    [[nodiscard]] std::uint32_t resident_pages() const noexcept { return resident_; }
++    [[nodiscard]] std::size_t statistics_bytes() const noexcept { return statistics_bytes_; }
++    [[nodiscard]] std::size_t page_bytes() const noexcept { return visits_ * kv_heads_ * kHeadPageBytes; }
++    [[nodiscard]] std::uint64_t captured_bytes() const noexcept { return captured_; }
++    [[nodiscard]] std::uint64_t restored_bytes() const noexcept { return restored_; }
++
++private:
++    void release_page(std::size_t id);
++    void archive(std::uint32_t id, std::span<std::byte> staging, const PageCopy& capture);
++
++    struct Page {
++        int slot = -1;
++        kvmem::HostKvRecord record;
++    };
++    kvmem::HostKvStorage& storage_;
++    kvmem::KvMemStore selector_;
++    kvmem::RawKvStore keys_;
++    std::uint32_t visits_, kv_heads_, query_heads_;
++    bool max_score_;
++    std::vector<Page> pages_;
++    std::vector<bool> occupied_;
++    std::vector<float> key_sum_;
++    std::uint32_t resident_ = 0, prepared_end_ = 0;
++    std::size_t statistics_bytes_ = 0;
++    std::uint64_t captured_ = 0, restored_ = 0;
++};
++
++} // namespace ninfer::models::inkling2
+diff --git a/src/models/inkling2/kvmem_page.h b/src/models/inkling2/kvmem_page.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a91aa43958d590985dcc61d22168f6106bb03fc
+--- /dev/null
++++ b/src/models/inkling2/kvmem_page.h
+@@ -0,0 +1,14 @@
++#pragma once
++
++#include <cstdint>
++
++namespace ninfer::models::inkling2 {
++
++inline constexpr std::uint32_t kMemoryPage = 64;
++
++struct MemoryPageView {
++    std::int32_t logical;
++    std::int32_t physical;
++};
++
++} // namespace ninfer::models::inkling2
+diff --git a/src/models/inkling2/sources.cmake b/src/models/inkling2/sources.cmake
+index 567155498f936f341fefaabeb2c5a16108ef39ba..4d47c7c8b3b94899a3387e4f03744a4b6743f800 100644
+--- a/src/models/inkling2/sources.cmake
++++ b/src/models/inkling2/sources.cmake
+@@ -2,6 +2,11 @@ target_sources(ninfer_model_loading PRIVATE
+   "${CMAKE_CURRENT_LIST_DIR}/config.cpp"
+   "${CMAKE_CURRENT_LIST_DIR}/model.cpp"
+ )
++add_library(ninfer_inkling2_kvmem_history STATIC "${CMAKE_CURRENT_LIST_DIR}/kvmem_history.cpp")
++ninfer_internal_includes(ninfer_inkling2_kvmem_history)
++target_link_libraries(ninfer_inkling2_kvmem_history PUBLIC kvmem)
++target_link_libraries(ninfer_model_runtime PRIVATE ninfer_inkling2_kvmem_history)
++
+ target_sources(ninfer_model_runtime PRIVATE
+   "${CMAKE_CURRENT_LIST_DIR}/cpu_experts.cpp"
+   "${CMAKE_CURRENT_LIST_DIR}/executor.cpp"
+diff --git a/src/runtime/engine/engine.cpp b/src/runtime/engine/engine.cpp
+index e154852502329b8cffa97b65bf2586384794da49..509cef69fa6d09447123d3e9592a73158e384146 100644
+--- a/src/runtime/engine/engine.cpp
++++ b/src/runtime/engine/engine.cpp
+@@ -135,6 +135,10 @@ EngineOptions with_family_attention(EngineOptions options) {
+     // MXFP8; no other family implements it. Flint and DeepSeek-V4.1 keep one cache of their own,
+     // which a caller's quantized default (ninfer-perplexity's int8) must not refuse.
+     const bool inkling2 = runtime::is_inkling2_artifact(options.artifact_path);
++    if (options.kvmem.selected_tokens && options.speculative.backend == SpeculativeBackend::DSpark &&
++        !inkling2) {
++        throw std::invalid_argument("KVMem with dSpark requires Inkling 2");
++    }
+     if (inkling2 && options.kv_cache_automatic) {
+         options.kv_cache = KvCacheStorage::Mxfp8;
+     }
+diff --git a/src/runtime/engine/inkling2_core.cpp b/src/runtime/engine/inkling2_core.cpp
+index 544e5a06c71203d05e54eb8785821c3a5adec200..d7565b6bddc9ad4ddae4606dce1c400ae0adeacb 100644
+--- a/src/runtime/engine/inkling2_core.cpp
++++ b/src/runtime/engine/inkling2_core.cpp
+@@ -136,6 +136,16 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
+     const bool dspark  = speculative.backend == SpeculativeBackend::DSpark;
+     const bool dflash2 = speculative.backend == SpeculativeBackend::DFlash2;
+     const bool block   = dspark || dflash2;
++    const bool managed = options.kvmem.selected_tokens != 0;
++    if (managed &&
++        (options.enable_vision || options.purpose != EnginePurpose::Generation ||
++         options.kvmem.recall_strategy != kvmem::RecallStrategy::Legacy ||
++         dflash2 || dspine || speculative.lookup_ngram ||
++         speculative.ngram_draft_tokens || options.kvmem.lrfu ||
++         options.kvmem.verify_transfers || !options.context_cache.hybrid.persistent_file.empty())) {
++        throw std::invalid_argument("Inkling KVMem currently supports text generation with Legacy "
++                                    "recall, live-slot prefixes and optional dSpark");
++    }
+     if (speculative.backend != SpeculativeBackend::None && !dspine && !block) {
+         throw std::invalid_argument("Inkling 2 drafts with its DSpark drafter (--spec dspark), its "
+                                     "DFlash2 drafter (--spec dflash2), a DSpine drafter (--spec "
+@@ -248,6 +258,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
+     frontend_phase.complete();
+     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
+     models::inkling2::ExecutorOptions executor;
++    executor.kvmem         = options.kvmem;
+     executor.max_context   = options.max_context;
+     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, 8);
+     executor.cuda_graphs   = options.use_cuda_graph;
+@@ -303,7 +314,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
+         }
+     }
+     // Causal scoring keeps no context between requests.
+-    executor.checkpoints   = options.context_cache.enabled &&
++    executor.checkpoints   = !managed && options.context_cache.enabled &&
+                            options.purpose == EnginePurpose::Generation;
+     // Prompt chunks of 2048 tokens whatever was requested: the routed
+     // experts' matrix kernel fills its widest tile only at wide chunks, and larger chunks grow the
+@@ -648,6 +659,7 @@ struct Inkling2Core::Impl {
+     const std::uint32_t domain;
+     const bool structured_output;
+     const bool reuse_prefixes;
++    const bool managed_memory;
+     const std::uint32_t drafts;       // drafts a round; 0 without speculation
+     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
+     const bool dspine;                // --spec dspine: the drafter proposes where no lookup does
+@@ -738,7 +750,8 @@ struct Inkling2Core::Impl {
+           pending_timeout(options.pending_timeout_ms),
+           domain(i.model->resources().public_token_count),
+           structured_output(options.structured_output),
+-          reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
++          reuse_prefixes(i.executor->options().checkpoints),
++          managed_memory(options.kvmem.selected_tokens != 0), drafts(i.executor->draft_tokens()),
+           lookup_ngram(options.speculative.lookup_ngram),
+           dspine(options.speculative.backend == SpeculativeBackend::DSpine),
+           backend(options.speculative.backend),
+@@ -753,6 +766,7 @@ struct Inkling2Core::Impl {
+               options.decode_rounds_per_prefill != 0
+                   ? options.decode_rounds_per_prefill
+                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
++        if (managed_memory) { stats.kvmem = i.executor->kvmem_summary(); }
+         if (block_drafts != 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
+             block_controller.emplace();
+             block_controller->reset(block_drafts, 1);
+@@ -1122,6 +1136,7 @@ struct Inkling2Core::Impl {
+         stats.running_requests      = running;
+         stats.prefilling_requests   = prefilling;
+         stats.decode_ready_requests = decoding;
++        if (managed_memory) { stats.kvmem = instance.executor->kvmem_summary(); }
+     }
+ 
+     // Drops every stored image of a prefix of the request's prompt.
+@@ -1378,6 +1393,7 @@ struct Inkling2Core::Impl {
+     }
+ 
+     [[nodiscard]] std::uint32_t reuse(const Slot& slot, const Request& prompt) const {
++        if (managed_memory && prompt.reusable) { return prefix_reuse(slot.fed, slot.media, prompt); }
+         if (!reuse_prefixes) { return 0; }
+         return std::max(prefix_reuse(slot.fed, slot.media, prompt),
+                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
+@@ -1439,6 +1455,10 @@ struct Inkling2Core::Impl {
+         // checkpoint at the end of its last prompt when the prompt continues that, else from the
+         // longest prefix the store keeps; what the sequence held goes to the store first.
+         std::uint32_t reused = 0;
++        if (managed_memory && r.reusable) {
++            reused = prefix_reuse(slot.fed, slot.media, r);
++            if (reused) { r.reuse_path = PrefixReusePath::PrivateEndpoint; }
++        }
+         if (reuse_prefixes && r.reusable) {
+             const std::uint32_t live       = prefix_reuse(slot.fed, slot.media, r);
+             const std::uint32_t anchored   = prefix_reuse(slot.anchor, slot.anchor_media, r);
+@@ -2414,6 +2434,7 @@ struct Inkling2Core::Impl {
+     // one) sets the same bounds here.
+     // A block drafter drafts for one request at a time.
+     [[nodiscard]] std::uint32_t round_drafts(std::size_t decoding) const noexcept {
++        if (managed_memory && backend == SpeculativeBackend::DSpark) { return drafts; }
+         if (block_drafts != 0) { return decoding == 1 ? drafts : 0U; }
+         return decoding == 1 ? drafts : decoding <= 3 ? 1U : 0U;
+     }
+@@ -2590,7 +2611,27 @@ struct Inkling2Core::Impl {
+             } catch (...) { fail(request, std::current_exception()); }
+         }
+         if (!batch.empty()) { plain_step(batch); }
+-        if (!speculative.empty()) { speculative_round(speculative, proposals, looked_up); }
++        if (!speculative.empty()) {
++            if (managed_memory && backend == SpeculativeBackend::DSpark) {
++                // Fit verification calls to the existing eight-column target kernel.
++                std::size_t first = 0;
++                while (first < speculative.size()) {
++                    std::size_t end = first, width = 0;
++                    while (end < speculative.size()) {
++                        const auto next_width = std::max(width, proposals[end].size() + 1);
++                        if ((end - first + 1) * next_width > 8) { break; }
++                        width = next_width;
++                        ++end;
++                    }
++                    speculative_round({speculative.begin() + first, speculative.begin() + end},
++                                      {proposals.begin() + first, proposals.begin() + end},
++                                      {looked_up.begin() + first, looked_up.begin() + end});
++                    first = end;
++                }
++            } else {
++                speculative_round(speculative, proposals, looked_up);
++            }
++        }
+         if (measured && batch.empty() && deferred.empty() && alone.empty()) {
+             block_controller->observe_execution(1, block_round_width, seconds(start, Clock::now()));
+         }
+@@ -3182,6 +3223,7 @@ void Inkling2Core::stop() noexcept {
+ }
+ 
+ SessionSlotRecord Inkling2Core::save_slot(std::uint32_t slot, const std::string& expected_digest) {
++    if (impl_->managed_memory) { throw std::invalid_argument("Inkling KVMem slot export is unavailable"); }
+     return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
+         return save_slot_record(*impl_, slot, expected_digest);
+     });
+@@ -3189,6 +3231,7 @@ SessionSlotRecord Inkling2Core::save_slot(std::uint32_t slot, const std::string&
+ 
+ std::pair<std::uint32_t, std::string> Inkling2Core::restore_slot(std::uint32_t slot,
+                                                          std::span<const std::uint8_t> record) {
++    if (impl_->managed_memory) { throw std::invalid_argument("Inkling KVMem slot import is unavailable"); }
+     return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
+         return restore_slot_record(*impl_, slot, record);
+     });
+@@ -3223,6 +3266,9 @@ Inkling2Core::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
+         }
+     }
+     if (const auto& branches = options.execution.branches) {
++        if (impl_->managed_memory) {
++            throw std::invalid_argument("Inkling KVMem does not support branched readout");
++        }
+         if (branches->empty() || options.execution.grammar ||
+             prompt.token_ids().size() + 1 > impl_->max_context) {
+             throw std::invalid_argument("a branched read needs branches and a text prompt");
+@@ -3442,12 +3488,16 @@ MemorySummary Inkling2Core::memory_summary() const {
+     MemorySummary out;
+     out.device      = impl_->device.rank(0).device;
+     out.max_context = impl_->max_context;
+-    out.kv_capacity = impl_->max_context;
++    out.kv_capacity = impl_->managed_memory
++        ? static_cast<std::uint32_t>(impl_->instance.executor->options().kvmem.device_tokens() *
++                                     impl_->slots.size())
++        : impl_->max_context;
+     out.kv_cache    = impl_->kv_cache;
+     out.host_kv_capacity_bytes = impl_->store.host_budget();
+     {
+         std::lock_guard lock(impl_->stats_mutex);
+         out.host_kv_occupied_bytes = impl_->stats.host_kv_occupied_bytes;
++        out.kvmem = impl_->stats.kvmem;
+     }
+     // A DSpine drafter's weights load beside the model's on its first device.
+     const auto* drafter = impl_->instance.model->dspine();
+diff --git a/src/serve/serve_options.cpp b/src/serve/serve_options.cpp
+index cf241762ca9b7fd0c8dc5b0d56261f6829a43d2c..e811affe980d8bcb3804b8c581b1c2ba6d36b205 100644
+--- a/src/serve/serve_options.cpp
++++ b/src/serve/serve_options.cpp
+@@ -2347,13 +2347,18 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
+         const bool memory_dflash2 = options.speculative.backend == SpeculativeBackend::DFlash2 &&
+             options.max_concurrency <= kMaximumConcurrency &&
+             options.speculative.draft_tokens >= 1 && options.speculative.draft_tokens <= 15;
++        // The artifact's family is checked by Engine before executing this route.
++        const bool memory_dspark = options.speculative.backend == SpeculativeBackend::DSpark &&
++            (options.kv_cache == KvCacheStorage::Mxfp8 || options.kv_cache_automatic) &&
++            options.speculative.draft_tokens <= 7 && options.speculative.ngram_draft_tokens == 0;
+         const bool memory_ngram_supported = options.speculative.ngram_draft_tokens == 0 ||
+             ((memory_mtp || memory_dflash2) && (options.max_concurrency == 1 || options.speculative.ngram_draft_tokens <= 15) &&
+              options.speculative.ngram_draft_tokens <= 63 &&
+              options.speculative.ngram_min_match >= 4 && options.speculative.ngram_min_match <= 64 &&
+              std::max(options.speculative.draft_tokens, options.speculative.ngram_draft_tokens) +
+                  options.speculative.draft_tokens <= options.kvmem.reserve_tokens);
+-        const bool memory_spec_supported = (ordinary || fixed_mtp || adaptive_mtp || memory_dflash2) && memory_ngram_supported &&
++        const bool memory_spec_supported = (ordinary || fixed_mtp || adaptive_mtp || memory_dflash2 ||
++            memory_dspark) && memory_ngram_supported &&
+             options.speculative.mtp_attention_window == 0;
+ 
+         if (legacy_cache_flag || hybrid_option_flag || original_cache_selected ||
+@@ -2373,7 +2378,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
+              options.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
+              options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value &&
+              options.kv_cache != KvCacheStorage::RotatedInt4KeyInt4ValueE8 &&
+-             options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value)) {
++             options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value &&
++             options.kv_cache != KvCacheStorage::Mxfp8)) {
+             throw std::invalid_argument("KVMem requires ordinary/fixed/adaptive MTP1..15 or single-GPU/layer-pipeline/heads-TP DFlash2 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), single-GPU, layer-pipeline or heads-TP BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 generation, 1..8 text or Vision lanes (overlay on one GPU), INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
+                 "and exclusive ownership of history caching");
+         }
+diff --git a/tests/models/inkling2/kvmem_history_test.cpp b/tests/models/inkling2/kvmem_history_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf18b87a77f55cbded08de9c7829ce2e596ae06b
+--- /dev/null
++++ b/tests/models/inkling2/kvmem_history_test.cpp
+@@ -0,0 +1,152 @@
++#include "models/inkling2/kvmem_history.h"
++#include "kvmem/spill_io.hpp"
++
++#include <algorithm>
++#include <filesystem>
++#include <iostream>
++#include <stdexcept>
++
++using namespace ninfer::models::inkling2;
++
++namespace {
++
++void check(bool ok, const char* message) {
++    if (!ok) { throw std::runtime_error(message); }
++}
++
++kvmem::KvMemStoreConfig config(std::uint32_t budget, std::uint32_t reserve) {
++    kvmem::KvMemStoreConfig cfg;
++    cfg.block_tokens = kMemoryPage;
++    cfg.select_budget = budget;
++    cfg.gen_budget = reserve;
++    cfg.sink_blocks = 1;
++    cfg.recent_blocks = 1;
++    return cfg;
++}
++
++// A fake device whose page copies use the production archive and restore logic.
++struct Device {
++    Device(std::size_t slots, std::size_t bytes)
++        : staging(bytes), payload(slots, std::vector<std::byte>(bytes)) {}
++
++    std::vector<MemoryPageView> prepare(KvmemHistory& lane, std::uint32_t begin, std::uint32_t end,
++                                       bool refresh = false, std::span<const float> query = {}) {
++        return lane.prepare(
++            begin, end, refresh, query, staging,
++            [&](std::uint32_t slot, std::span<std::byte> bytes) {
++                std::copy(payload.at(slot).begin(), payload.at(slot).end(), bytes.begin());
++            },
++            [&](std::uint32_t slot, std::span<std::byte> bytes) {
++                std::copy(bytes.begin(), bytes.end(), payload.at(slot).begin());
++            });
++    }
++
++    std::vector<std::byte> staging;
++    std::vector<std::vector<std::byte>> payload;
++};
++
++void cold_page(const std::filesystem::path& directory) {
++    constexpr std::size_t bytes = 8 * 8 * kHeadPageBytes;
++    auto spill = std::make_shared<kvmem::SpillFile>(directory, bytes * 16);
++    kvmem::HostKvStorage storage(2 * bytes, spill);
++    KvmemHistory lane(storage, config(192, 64), 8, 8, 24, false);
++    Device gpu(4, lane.page_bytes());
++    auto view = gpu.prepare(lane, 0, 256);
++    check(view.size() == 4 && lane.frontier() == 0, "uncommitted pages advanced the frontier");
++    for (std::size_t i = 0; i < view.size(); ++i) {
++        auto& page = gpu.payload[view[i].physical / kMemoryPage];
++        for (std::size_t head = 0; head < 8 * 8; ++head) {
++            auto* row = page.data() + head * kHeadPageBytes;
++            std::fill_n(row, kCodePageBytes, i == 1 ? std::byte{0x38} : std::byte{0xb8});
++            std::fill_n(row + kCodePageBytes, kScalePageBytes, std::byte{127});
++            // Fill V planes independently to catch incorrectly swapped offsets.
++            std::fill_n(row + kCodePageBytes + kScalePageBytes, kCodePageBytes,
++                        std::byte(17 + head));
++            std::fill_n(row + 2 * kCodePageBytes + kScalePageBytes, kScalePageBytes,
++                        std::byte(90 + head));
++        }
++    }
++    const auto expected = gpu.payload[view[1].physical / kMemoryPage];
++    lane.commit(256);
++    std::vector<float> query(8 * 24 * 128, -1.0F);
++    view = gpu.prepare(lane, 256, 320, false, query);
++    check(std::none_of(view.begin(), view.end(), [](auto p) { return p.logical == 64; }),
++          "test page remained resident");
++    std::fill(gpu.payload[view.back().physical / kMemoryPage].begin(),
++              gpu.payload[view.back().physical / kMemoryPage].end(), std::byte{0});
++    lane.commit(320);
++    check(storage.disk_bytes() >= bytes, "storage did not spill");
++
++    const auto before = storage.io_stats();
++    std::fill(query.begin(), query.end(), 1.0F);
++    view = gpu.prepare(lane, 320, 326, true, query);
++    const auto recalled = std::find_if(view.begin(), view.end(), [](auto p) {
++        return p.logical == 64;
++    });
++    check(recalled != view.end(), "query did not recall the cold page");
++    check(gpu.payload[recalled->physical / kMemoryPage] == expected, "native page changed on restore");
++    check(storage.io_stats().read_bytes - before.read_bytes == bytes, "no cold page read");
++    lane.commit(321);
++    check(lane.frontier() == 321, "rejected drafts changed frontier");
++    lane.rewind(320);
++    gpu.prepare(lane, 320, 322);
++    lane.commit(322);
++    check(lane.frontier() == 322, "append after rewind failed");
++    std::cout << "native-size cold page read and exact MXFP8 byte comparison passed; bytes="
++              << bytes << '\n';
++}
++
++void logical_capacity(const std::filesystem::path& directory) {
++    constexpr std::uint32_t context = 512 * 1024, chunk = 4096;
++    constexpr std::size_t bytes = kHeadPageBytes; // reduced geometry for an offline test
++    auto spill = std::make_shared<kvmem::SpillFile>(directory, 512ULL << 20);
++    kvmem::HostKvStorage storage(8ULL << 20, spill);
++    const auto cfg = config(chunk, chunk);
++    KvmemHistory first(storage, cfg, 1, 1, 3, false);
++    KvmemHistory second(storage, cfg, 1, 1, 3, false);
++    KvmemHistory third(storage, cfg, 1, 1, 3, false);
++    Device gpu0(2 * chunk / kMemoryPage, bytes), gpu1(2 * chunk / kMemoryPage, bytes),
++           gpu2(2 * chunk / kMemoryPage, bytes);
++    for (std::uint32_t begin = 0; begin < context; begin += chunk) {
++        Device* devices[] = {&gpu0, &gpu1, &gpu2};
++        KvmemHistory* lanes[] = {&first, &second, &third};
++        for (int i = 0; i < 3; ++i) {
++            auto& lane = *lanes[i];
++            const auto view = devices[i]->prepare(lane, begin, begin + chunk);
++            check(lane.resident_pages() <= 2 * chunk / kMemoryPage, "device budget exceeded");
++            check(view.front().logical == 0 && view.back().logical == int(begin + chunk - kMemoryPage),
++                  "invalid logical key order");
++            for (auto page : view) {
++                auto& data = devices[i]->payload[page.physical / kMemoryPage];
++                if (page.logical >= int(begin)) {
++                    data.back() = std::byte(i + 1);
++                } else {
++                    check(data.back() == std::byte(i + 1), "payload crossed lanes");
++                }
++            }
++            lane.commit(begin + chunk);
++        }
++    }
++    check(first.frontier() == context && second.frontier() == context && third.frontier() == context,
++          "logical capacity not reached");
++    check(storage.disk_bytes() != 0, "shared storage did not spill");
++    check(storage.charged_bytes() <= storage.capacity_bytes(), "Host quota exceeded");
++    first.reset();
++    check(first.frontier() == 0 && second.frontier() == context && third.frontier() == context,
++          "one slot's reset disturbed another slot");
++    std::cout << "three independent 524288-token logical frontiers with shared disk quota passed\n";
++}
++
++} // namespace
++
++int main(int argc, char** argv) {
++    try {
++        const auto path = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::current_path();
++        cold_page(path);
++        logical_capacity(path);
++        return 0;
++    } catch (const std::exception& error) {
++        std::cerr << error.what() << '\n';
++        return 1;
++    }
++}
+diff --git a/tests/models/inkling2/test_kernels.cpp b/tests/models/inkling2/test_kernels.cpp
+index d6c3c784f1452a727166fc8756b9fa22eba899a5..0d5f4ca2dd5f6b357294c41456ffd99e766a8b0b 100644
+--- a/tests/models/inkling2/test_kernels.cpp
++++ b/tests/models/inkling2/test_kernels.cpp
+@@ -893,6 +893,96 @@ void attention_case(const AttentionCase& c, std::mt19937& rng) {
+ // split and BF16 output (splits > 1) or BF16 and q8_1 outputs (one split), so that speculative
+ // decoding keeps the text of plain decoding. On an RTX 5090 every grouped row's partials differed
+ // while the compiler was free to contract the grouped kernel's products and sums in another order.
++void managed_attention_case(bool prefill) {
++    constexpr int page = mi::kMemoryPage, slots = 3 * page;
++    constexpr int head_stride = slots * kD, seq_stride = kKv * head_stride;
++    const std::vector<mi::MemoryPageView> pages{
++        {0, 2 * page}, {1920, 0}, {2048, page},
++        {0, page}, {7680, 2 * page}, {8192, 0},
++    };
++    std::vector<int> pos, sequences, last;
++    for (int row = 0; row < (prefill ? 40 : 5); ++row) {
++        const int s = !prefill && row >= 2 ? 1 : 0;
++        const int offset = 2 + row;
++        sequences.push_back(s);
++        pos.push_back(pages[3 * s + 2].logical + offset);
++        last.push_back(2 * page + offset);
++    }
++    const int rows = int(pos.size());
++    std::vector<__half> k_cells(2 * seq_stride, __float2half(0.0F)), v_cells(2 * seq_stride);
++    for (int s = 0; s < 2; ++s) {
++        for (int h = 0; h < kKv; ++h) {
++            for (int index = 0; index < slots; ++index) {
++                auto* key = k_cells.data() + s * seq_stride + h * head_stride + index * kD;
++                auto* value = v_cells.data() + s * seq_stride + h * head_stride + index * kD;
++                *key = __float2half(float((index + 13 * s) % 21) / 32);
++                std::fill_n(value, kD, __float2half(float((index + 13 * s) % 71) / 32));
++            }
++        }
++    }
++    std::vector<float> q(rows * kHeads * kD), r(rows * kHeads * kRel);
++    for (int row = 0; row < rows * kHeads; ++row) {
++        q[row * kD] = 0.5F;
++        r[row * kRel] = 0.25F;
++    }
++    std::vector<float> relative(kExtent * kRel);
++    for (int i = 0; i < kExtent; ++i) { relative[i * kRel] = float(i % 37) / 32; }
++    auto dk = upload(k_cells), dv = upload(v_cells), dq = upload(q), dr = upload(r),
++         dt = upload(relative), dp = upload(pages), dpos = upload(pos), ds = upload(sequences),
++         dl = upload(last);
++    const int splits = prefill ? 1 : 8;
++    DeviceBuffer partial(k::attention_workspace_floats(rows, kHeads, splits) * sizeof(float));
++    DeviceBuffer far(k::attention_workspace_floats(rows, kHeads, 1) * sizeof(float));
++    DeviceBuffer out(q.size() * sizeof(bf16));
++    k::AttentionArgs a;
++    a.rows.positions = as<int>(dpos);
++    a.rows.sequences = prefill ? nullptr : as<int>(ds);
++    a.rows.tokens = rows;
++    a.rows.chunk = prefill;
++    a.rows.first = pos.front();
++    a.q = as<float>(dq);
++    a.r = as<float>(dr);
++    a.table = as<float>(dt);
++    a.extent = kExtent;
++    a.k_cache = as<__half>(dk);
++    a.v_cache = as<__half>(dv);
++    a.seq_stride = seq_stride;
++    a.head_stride = head_stride;
++    a.query_heads = kHeads;
++    a.kv_heads = kKv;
++    a.pages = as<mi::MemoryPageView>(dp);
++    a.page_stride = 3;
++    a.key_last = as<int>(dl);
++    a.splits = splits;
++    a.partial = as<float>(partial);
++    a.far = prefill ? as<float>(far) : nullptr;
++    a.row_group = prefill ? 1 : 3;
++    a.row_groups = prefill ? 0 : 2;
++    a.out = as<bf16>(out);
++    k::attention(a, nullptr);
++    sync("managed attention");
++    const auto result = download<bf16>(out, q.size());
++    double worst = 0;
++    for (int row = 0; row < rows; ++row) {
++        double numerator = 0, mass = 0;
++        for (int rank = 0; rank <= last[row]; ++rank) {
++            const auto& mapping = pages[3 * sequences[row] + rank / page];
++            const int distance = pos[row] - (mapping.logical + rank % page);
++            const int index = (mapping.physical + rank % page) * kD + sequences[row] * seq_stride;
++            const double bias = distance < kExtent ? 0.25 * relative[distance * kRel] : 0;
++            const double weight = std::exp(0.5 * __half2float(k_cells[index]) + bias);
++            numerator += weight * __half2float(v_cells[index]);
++            mass += weight;
++        }
++        for (int i = 0; i < kHeads * kD; ++i) {
++            const double value = __bfloat162float(result[row * kHeads * kD + i]);
++            worst = std::max(worst, std::abs(value - numerator / mass));
++        }
++    }
++    report(worst <= 0.006, std::string(prefill ? "managed prefill" : "managed two-lane verify") +
++           ", gapped logical positions and shuffled device slots; max " + num(worst));
++}
++
+ void attention_rows_case(int first, int count, int splits, std::mt19937& rng) {
+     constexpr int kMax = 4;
+     const int slots = first + count + kMax, width = kHeads * kD;
+@@ -1751,6 +1841,9 @@ int main() {
+         kv_case("verification rows", verify, true, rng, true);
+         kv_case("prompt chunk", chunk, true, rng, true);
+ 
++        managed_attention_case(true);
++        managed_attention_case(false);
++
+         const int ring = kWindow + 64;
+         attention_case({"window ring, decode", {{5, 1100, 3000}, {0, 1, 2}}, ring, kWindow, 1}, rng);
+         attention_case({"window ring, decode", {{5, 1100, 3000}, {0, 1, 2}}, ring, kWindow, 9}, rng);
+diff --git a/tests/models/inkling2/tests.cmake b/tests/models/inkling2/tests.cmake
+index 5ed21090925b1a49ca7c23b9a2119819984e9058..1d2518ec9563b7953f5f2973392ad9598573de66 100644
+--- a/tests/models/inkling2/tests.cmake
++++ b/tests/models/inkling2/tests.cmake
+@@ -1,3 +1,11 @@
++add_executable(ninfer_inkling2_kvmem_history_test
++  "${CMAKE_CURRENT_LIST_DIR}/kvmem_history_test.cpp"
++)
++target_compile_features(ninfer_inkling2_kvmem_history_test PRIVATE cxx_std_20)
++target_include_directories(ninfer_inkling2_kvmem_history_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
++target_link_libraries(ninfer_inkling2_kvmem_history_test PRIVATE ninfer_inkling2_kvmem_history)
++add_test(NAME ninfer_inkling2_kvmem_history_test COMMAND ninfer_inkling2_kvmem_history_test)
++
+ ninfer_add_test(ninfer_inkling2_kernels_test
+   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kernels.cpp"
+   LIBRARIES ninfer_model_runtime)

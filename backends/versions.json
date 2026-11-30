@@ -100,7 +100,7 @@
     "base_commit": "5fe3107796c050d5ab6e7c0e23f0a921958914e3",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "c00e51ea0c54f2e8fcaf8dd21cf828edd134910a",
+    "patched_tree": "e1e98364e4dfa436abad632e12dbe19be32df493",
     "patches": [
       {
         "id": "kvmem-2026-11-25",
@@ -199,6 +199,33 @@
           "ninfer-layerwise-auto-budget"
         ],
         "after_tree": "c00e51ea0c54f2e8fcaf8dd21cf828edd134910a"
+      },
+      {
+        "id": "ninfer-kvmem-window-resume",
+        "path": "backends/patches/ninfer-kvmem-window-resume.patch",
+        "sha256": "5ae014e7e14748d795194aa577fcb5991aa633aacc204b274f36c14679248510",
+        "requires": [
+          "ninfer-layerwise-budget-graph"
+        ],
+        "after_tree": "1f5838e4e0e13827c2b6447a27be5df4df1f907f"
+      },
+      {
+        "id": "ninfer-inkling2-kvmem",
+        "path": "backends/patches/ninfer-inkling2-kvmem.patch",
+        "sha256": "dee14f1dd150e5cb17ad22c4455cd9b929bae7f6cae8a02bf7b9faf81fcf2a74",
+        "requires": [
+          "ninfer-kvmem-window-resume"
+        ],
+        "after_tree": "4360fe4b202becb48040c14831982a26de3ab9dc"
+      },
+      {
+        "id": "ninfer-inkling2-native-artifact",
+        "path": "backends/patches/ninfer-inkling2-native-artifact.patch",
+        "sha256": "dba16a72c177a4f41155b3f022c86db6026a5e45107383f6be230035ad5e5be6",
+        "requires": [
+          "ninfer-inkling2-kvmem"
+        ],
+        "after_tree": "e1e98364e4dfa436abad632e12dbe19be32df493"
       }
     ]
   },

@@ -1,0 +1,1443 @@
+diff --git a/docs/inkling2.md b/docs/inkling2.md
+index fc30c83980fab40622ab0662be3ec7359a6688c2..ddabe1d5c73099f211893a223e92bc3e0997913b 100644
+--- a/docs/inkling2.md
++++ b/docs/inkling2.md
+@@ -1,5 +1,21 @@
+ # Inkling 2 Mini
+ 
++## Native NInfer artifacts
++
++The loader accepts a NInfer v3 `inkling2_text` artifact from Neroued's `inkling2`
++conversion recipe. It binds native NVFP4_MUL and MXFP8 expert banks in their
++stored planes, expands the small dense operands needed by the executor to FP32,
++and assembles the dSpark recurrent projection from its three source bindings.
++The artifact and its quantization words stay intact.
++
++This path uses single-device expert residency and BF16 expert activations.
++Calibrated NVFP4 A4 expert Uses require a different execution path. An optional
++Vision component uses the existing still-image encoder with KVMem disabled.
++
++Set `NINFER_TEST_INKLING2_NATIVE` to a Mini artifact containing text, Vision and
++dSpark to run `ninfer_inkling2_native_artifact_test` on the host. It binds all
++three components and plans the device weights without creating a CUDA context.
++
+ ## Experimental KVMem for text
+ 
+ Use a single CUDA device and a text artifact with its independent per-pass KV
+diff --git a/src/artifact/formats.cpp b/src/artifact/formats.cpp
+index 1bb249c518175e5a39ff752507d967f88cc8911e..24bea18b014c39aee427d98d5ab80aeba9cb4d83 100644
+--- a/src/artifact/formats.cpp
++++ b/src/artifact/formats.cpp
+@@ -21,6 +21,8 @@ constexpr std::array kFormats = {
+     std::pair{QType::PTQ1_G128_FP16, std::string_view{"ptq1_g128_fp16"}},
+     std::pair{QType::T5_G128_FP16, std::string_view{"t5_g128_fp16"}},
+     std::pair{QType::NVFP4, std::string_view{"nvfp4"}},
++    std::pair{QType::NVFP4_MUL, std::string_view{"nvfp4_mul"}},
++    std::pair{QType::MXFP8, std::string_view{"mxfp8"}},
+     std::pair{QType::FP8_E4M3FN_ROW_BF16, std::string_view{"fp8_e4m3fn_row_bf16"}},
+     std::pair{QType::FP8_E4M3FN_ROW_FP16, std::string_view{"fp8_e4m3fn_row_fp16"}},
+     std::pair{QType::GGUF_Q8_0, std::string_view{"gguf_q8_0"}},
+@@ -54,6 +56,9 @@ constexpr std::array kLayouts = {
+     std::pair{QuantLayout::RowInterleaved, std::string_view{"row_interleaved_v1"}},
+     std::pair{QuantLayout::BlockScaleK16M128x4, std::string_view{"block_scale_k16_m128x4_v1"}},
+     std::pair{QuantLayout::GgufBlocks, std::string_view{"gguf_blocks_v1"}},
++    std::pair{QuantLayout::BatchedBlockScaleK16M128x4,
++              std::string_view{"batched_block_scale_k16_m128x4_v1"}},
++    std::pair{QuantLayout::RowGroupScale, std::string_view{"row_group_scale_v1"}},
+ };
+ 
+ // Layouts a device may hold but an artifact may never declare. They are produced by a load-time
+diff --git a/src/core/qtype.h b/src/core/qtype.h
+index 0dcfcdde82ed34437d6a20a99a30f8bc29fc1e6c..2a6d2482ba0b8a6c73ba55f1febc0c464da780b6 100644
+--- a/src/core/qtype.h
++++ b/src/core/qtype.h
+@@ -66,6 +66,8 @@ enum class QType : std::uint16_t {
+     // KVMem's native row-split PTQ1_0 and T5 share the ternary values with the GGUF format.
+     PTQ1_G128_FP16 = 35,
+     T5_G128_FP16 = 36,
++    NVFP4_MUL = 37,
++    MXFP8 = 38,
+ };
+ 
+ // The native ternary kernels consume these row-split formats.
+diff --git a/src/core/weight.h b/src/core/weight.h
+index c2ca71de4818af8fe460b178213e208173c15f9c..7b2a8c66c0079355bd08b38981136409673d7403 100644
+--- a/src/core/weight.h
++++ b/src/core/weight.h
+@@ -23,6 +23,8 @@ enum class QuantLayout : std::uint16_t {
+     // Rows of whole ggml blocks, as a GGUF stores them.
+     GgufBlocks = 5,
+     RowInterleaved = 6,
++    BatchedBlockScaleK16M128x4 = 7,
++    RowGroupScale = 8,
+ };
+ 
+ // Rows per stored panel. Four 32-byte records is exactly one 128-byte line, which is all the
+diff --git a/src/core/weight_view.cpp b/src/core/weight_view.cpp
+index 731f3764a95b78f3ccb124a32f46ba01b9105a0f..5e9f3081fb47d561bd0bf80471ff66c4868f23af 100644
+--- a/src/core/weight_view.cpp
++++ b/src/core/weight_view.cpp
+@@ -101,6 +101,32 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
+         }
+         return out;
+     }
++    if (format == QType::NVFP4_MUL || format == QType::MXFP8) {
++        const bool fp4 = format == QType::NVFP4_MUL;
++        if ((shape.size() != 2 && shape.size() != 3) ||
++            layout != (fp4 ? QuantLayout::BatchedBlockScaleK16M128x4
++                           : QuantLayout::RowGroupScale)) {
++            throw std::invalid_argument("native expert bank format, layout or rank mismatch");
++        }
++        const auto n = shape[shape.size() - 2], k = shape.back();
++        if (fp4 ? n % 128 || k % 64 : k % 32) {
++            throw std::invalid_argument("native expert bank does not cover whole quantization tiles");
++        }
++        out.group_size = fp4 ? 16 : 32;
++        out.padded_columns = k;
++        out.code_bytes_per_row = fp4 ? k / 2 : k;
++        out.scale_bytes_per_row = k / out.group_size;
++        out.code_bytes = fp4 ? out.elements / 2 : out.elements;
++        out.scale_offset = aligned(out.code_bytes, 256);
++        out.scale_bytes = out.elements / out.group_size;
++        out.bytes = add(out.scale_offset, out.scale_bytes);
++        if (fp4) {
++            out.divisor_offset = out.bytes; // This layout stores one multiplier per matrix.
++            out.divisor_count = shape.size() == 3 ? shape.front() : 1;
++            out.bytes = add(out.bytes, mul(out.divisor_count, 4));
++        }
++        return out;
++    }
+     if (shape.size() != 2) { throw std::invalid_argument("quantized weight must be a matrix"); }
+     const auto n       = shape[0];
+     const auto k       = shape[1];
+diff --git a/src/models/inkling2/config.cpp b/src/models/inkling2/config.cpp
+index 7e4d3be7cbf4905d4dc103bee4636387d7e08230..6603719b334d8f9146d0563af871bc6fb4be842b 100644
+--- a/src/models/inkling2/config.cpp
++++ b/src/models/inkling2/config.cpp
+@@ -40,6 +40,19 @@ void architecture(const Json& value, const char* name, const char* model_type) {
+ }
+ 
+ std::vector<bool> layer_kinds(const Json& value, std::uint32_t count, const char* what) {
++    if (value.contains("local_layer_ids")) {
++        const auto& local = value.at("local_layer_ids");
++        if (!local.is_array()) { throw ArtifactError(std::string(what) + ": invalid local layers"); }
++        std::vector<bool> full(count, true);
++        for (const auto& layer : local) {
++            const auto index = artifact::require_u64(layer, "local_layer_ids");
++            if (index >= count || !full[index]) {
++                throw ArtifactError(std::string(what) + ": invalid or repeated local layer");
++            }
++            full[index] = false;
++        }
++        return full;
++    }
+     const auto& layers = value.at("layer_types");
+     if (!layers.is_array() || layers.size() != count) {
+         throw ArtifactError(std::string(what) + ": layer_types must name every layer");
+@@ -74,7 +87,8 @@ std::vector<std::pair<std::uint32_t, std::uint32_t>> TextConfig::visits() const
+ }
+ 
+ TextConfig parse_text_config(const Json& value) {
+-    architecture(value, "Inkling2ForCausalLM", "inkling2");
++    const bool native = value.value("model_type", "") == "inkling2_text";
++    architecture(value, "Inkling2ForCausalLM", native ? "inkling2_text" : "inkling2");
+     TextConfig out;
+     out.hidden_size             = integer(value, "hidden_size");
+     out.vocab_size              = integer(value, "vocab_size");
+@@ -102,12 +116,27 @@ TextConfig parse_text_config(const Json& value) {
+     out.route_scale             = real(value, "route_scale");
+     out.logit_softcap           = real(value, "final_logit_softcapping");
+     out.full_attention          = layer_kinds(value, out.num_hidden_layers, "Inkling 2 config");
+-    if (!value.contains("loop") || !value.at("loop").is_object()) {
++    if (native &&
++        (integer(value, "swa_num_attention_heads") != out.num_attention_heads ||
++         integer(value, "swa_num_key_value_heads") != out.num_key_value_heads ||
++         integer(value, "swa_head_dim") != out.head_dim ||
++         !value.value("attn_res_normalize_values", false) ||
++         !value.value("use_value_norm_no_gamma", false) || value.value("q_bias", true) ||
++         value.value("o_bias", true) || !value.value("use_gate_bias", false) ||
++         value.value("n_shared_experts", 1) != 0)) {
++        throw ArtifactError("Inkling 2 native config: unsupported attention or expert geometry");
++    }
++    const char* loop_key = native ? "loop_config" : "loop";
++    if ((!native || value.contains(loop_key)) &&
++        (!value.contains(loop_key) || !value.at(loop_key).is_object())) {
+         throw ArtifactError("Inkling 2 config: missing loop");
+     }
+-    const Json& loop = value.at("loop");
+-    out.num_passes   = integer(loop, "num_passes");
++    if (value.contains(loop_key)) { out.num_passes = integer(value.at(loop_key), "num_passes"); }
+     if (out.num_passes > 1) {
++        const Json& loop = value.at(loop_key);
++        if (native && loop.value("is_varloop", true)) {
++            throw ArtifactError("Inkling 2 native config: variable loop counts are unsupported");
++        }
+         out.core_start = integer(loop, "core_start");
+         out.core_end   = integer(loop, "core_end");
+         out.gate_rank  = integer(loop, "gate_rank");
+@@ -145,8 +174,16 @@ TextConfig parse_text_config(const Json& value) {
+     return out;
+ }
+ 
+-VisionConfig parse_vision_config(const Json& value, const TextConfig& text) {
+-    architecture(value, "Inkling2VisionModel", "inkling2_vision");
++VisionConfig parse_vision_config(const Json& value, const TextConfig& text,
++                                std::optional<std::uint32_t> native_image_token) {
++    if (native_image_token) {
++        if (value.value("model_type", "") != "inkling2_vision" ||
++            value.value("projector_bias", true)) {
++            throw ArtifactError("Inkling 2 native vision: unsupported model or projector bias");
++        }
++    } else {
++        architecture(value, "Inkling2VisionModel", "inkling2_vision");
++    }
+     constexpr const char* what = "Inkling 2 vision config";
+     VisionConfig out;
+     out.hidden_size         = integer(value, "hidden_size", what);
+@@ -158,12 +195,14 @@ VisionConfig parse_vision_config(const Json& value, const TextConfig& text) {
+     out.projection_hidden   = integer(value, "projection_hidden_dim", what);
+     out.posemb_grid         = integer(value, "posemb_grid_size", what);
+     out.text_hidden_size    = integer(value, "text_hidden_size", what);
+-    out.max_image_tokens    = integer(value, "max_image_tokens", what);
+-    out.image_token_id      = integer(value, "image_token_id", what);
++    out.max_image_tokens    = native_image_token ? 4096 : integer(value, "max_image_tokens", what);
++    out.image_token_id      = native_image_token ? *native_image_token
++                                                  : integer(value, "image_token_id", what);
+     out.layer_norm_eps      = real(value, "layer_norm_eps", false, what);
+-    out.rope_theta          = real(value, "rope_theta", false, what);
++    out.rope_theta          = native_image_token ? 10000.0f : real(value, "rope_theta", false, what);
+     if (out.text_hidden_size != text.hidden_size || out.num_attention_heads == 0 ||
+         out.hidden_size % out.num_attention_heads != 0 || out.head_dim() % 4 != 0 ||
++        (native_image_token && integer(value, "head_dim", what) != out.head_dim()) ||
+         out.head_dim() > 128 || out.hidden_size % 4 != 0 || out.hidden_size > 4096 ||
+         out.merge_size == 0 || out.max_image_tokens == 0 ||
+         out.image_token_id >= text.unpadded_vocab_size) {
+@@ -173,7 +212,8 @@ VisionConfig parse_vision_config(const Json& value, const TextConfig& text) {
+ }
+ 
+ DSparkConfig parse_dspark_config(const Json& value, const TextConfig& text) {
+-    architecture(value, "Inkling2DSpark", "inkling2_dspark");
++    const bool native = value.at("architectures") == Json::array({"Inkling2DSparkDraftModel"});
++    architecture(value, native ? "Inkling2DSparkDraftModel" : "Inkling2DSpark", "inkling2_dspark");
+     constexpr const char* what = "Inkling 2 DSpark config";
+     DSparkConfig out;
+     out.num_hidden_layers   = integer(value, "num_hidden_layers", what);
+@@ -187,6 +227,14 @@ DSparkConfig parse_dspark_config(const Json& value, const TextConfig& text) {
+     out.rope_theta          = real(value, "rope_theta", false, what);
+     out.rms_norm_eps        = real(value, "rms_norm_eps", false, what);
+     out.full_attention      = layer_kinds(value, out.num_hidden_layers, what);
++    if (native &&
++        (integer(value, "hidden_size", what) != text.hidden_size ||
++         integer(value, "vocab_size", what) != text.vocab_size ||
++         integer(value, "unpadded_vocab_size", what) != text.unpadded_vocab_size ||
++         value.value("markov_head_type", "") != "rnn_hidden" ||
++         real(value, "final_logit_softcapping", false, what) != text.logit_softcap)) {
++        throw ArtifactError("Inkling 2 DSpark config: native drafter differs from its text target");
++    }
+     const auto& targets     = value.at("target_layer_ids");
+     if (!targets.is_array() || targets.size() < 2) {
+         throw ArtifactError("Inkling 2 DSpark config: target_layer_ids must name its taps");
+diff --git a/src/models/inkling2/config.h b/src/models/inkling2/config.h
+index b04e3d9d650a893f42bdb850e295d9223e29f7a1..f2b2d648c675b4396749f7c061d8c84975b5e7d0 100644
+--- a/src/models/inkling2/config.h
++++ b/src/models/inkling2/config.h
+@@ -133,7 +133,9 @@ struct DSparkConfig {
+ // Each throws artifact::ArtifactError naming the field that is missing, malformed or outside the
+ // implemented geometry.
+ [[nodiscard]] TextConfig parse_text_config(const artifact::Json& value);
+-[[nodiscard]] VisionConfig parse_vision_config(const artifact::Json& value, const TextConfig& text);
++[[nodiscard]] VisionConfig parse_vision_config(
++    const artifact::Json& value, const TextConfig& text,
++    std::optional<std::uint32_t> native_image_token = std::nullopt);
+ [[nodiscard]] DSparkConfig parse_dspark_config(const artifact::Json& value, const TextConfig& text);
+ [[nodiscard]] dflash2::Config parse_dflash2_config(const artifact::Json& value,
+                                                    const TextConfig& text);
+diff --git a/src/models/inkling2/executor.cpp b/src/models/inkling2/executor.cpp
+index 6a1f538e0d67fe0b0c25cb767495f2ddaced5269..68f9505a6b1b2a88aa64889452b186ef53066d0b 100644
+--- a/src/models/inkling2/executor.cpp
++++ b/src/models/inkling2/executor.cpp
+@@ -148,6 +148,7 @@ struct LayerPlan {
+     int delivery_layer = -1;
+     gguf::GgmlType gate_up_type{}, down_type{};
+     bool bf16 = false; // BF16 experts (both banks), multiplied by kernels::bf16_expert_rows
++    kernels::PackedExpertRows packed_gate_up, packed_down;
+     std::int64_t gate_up_row_bytes = 0, down_row_bytes = 0;
+     DeviceBuffer tables; // pointers: [E] gate, [E] up, [E] gate_up, [E] down
+     bool gate_up_aligned16 = true, down_aligned16 = true;
+@@ -200,6 +201,7 @@ struct SparkLayer {
+ struct Spark {
+     const DSparkConfig* config = nullptr;
+     std::vector<SparkLayer> layers;
++    bool bf16 = false;
+     const float *mix = nullptr, *context_norm = nullptr, *final_norm = nullptr,
+                 *mask_embedding = nullptr, *joint = nullptr, *joint_bias = nullptr,
+                 *markov_out_bias = nullptr;
+@@ -698,7 +700,19 @@ struct Executor::Impl {
+         p.moe_conv    = fp32(model, mw.output_conv, hidden * kTaps);
+         if (mw.gate_up_scale) { p.gate_up_scale = fp32(model, *mw.gate_up_scale, e); }
+         if (mw.down_scale) { p.down_scale = fp32(model, *mw.down_scale, e); }
+-        if (model.expert_residency() == ExpertResidency::Device) {
++        if (model.native_experts()) {
++            const auto bank = [&](bool down) {
++                const auto& parent = model.native_expert(i, down);
++                const auto* data = reinterpret_cast<const std::uint8_t*>(parent.data);
++                const auto& g = parent.geometry;
++                return kernels::PackedExpertRows{
++                    data, data + g.scale_offset,
++                    g.format == QType::NVFP4_MUL
++                        ? reinterpret_cast<const float*>(data + g.divisor_offset) : nullptr};
++            };
++            p.packed_gate_up = bank(false);
++            p.packed_down = bank(true);
++        } else if (model.expert_residency() == ExpertResidency::Device) {
+             const auto bank_tables = [&](WeightId gate_up_id, WeightId down_id, std::uint32_t first,
+                                          std::uint32_t last) {
+                 const Weight gate_up = matrix(model, {gate_up_id});
+@@ -765,8 +779,9 @@ struct Executor::Impl {
+             p.gate_up_row_bytes = std::int64_t(bank.gate_up_row_bytes);
+             p.down_row_bytes    = std::int64_t(bank.down_row_bytes);
+         }
+-        bf16_rows = bf16_rows || p.bf16;
+-        if (!p.bf16 && (!gguf::moe_matrix_supported(p.gate_up_type, 2 * width, hidden, true) ||
++        bf16_rows = bf16_rows || p.bf16 || p.packed_gate_up.codes;
++        if (!p.bf16 && !p.packed_gate_up.codes &&
++            (!gguf::moe_matrix_supported(p.gate_up_type, 2 * width, hidden, true) ||
+                         !gguf::moe_matrix_supported(p.down_type, hidden, width, true))) {
+             throw std::invalid_argument("Inkling 2: no integer expert kernel for these expert "
+                                         "formats");
+@@ -1132,6 +1147,10 @@ struct Executor::Impl {
+             l.gate = mlp[0];
+             l.up   = mlp[1];
+             l.down = parts_of({lw.down}, {hidden}).front();
++            for (const Weight* matrix : {&l.query, &l.key, &l.value, &l.output, &l.context_key,
++                                         &l.context_value, &l.gate, &l.up, &l.down}) {
++                d->bf16 = d->bf16 || matrix->qtype == QType::BF16;
++            }
+             l.context_norm     = fp32(model, lw.context_norm, hidden);
+             l.attention_norm   = fp32(model, lw.attention_norm, hidden);
+             l.ffn_norm         = fp32(model, lw.ffn_norm, hidden);
+@@ -1205,7 +1224,8 @@ struct Executor::Impl {
+         ma.slots          = kR;
+         Q8Act xq;
+         __nv_bfloat16* xb = nullptr;
+-        if (c.q8) {
++        const bool q8 = c.q8 && !d.bf16;
++        if (q8) {
+             xq           = alloc_q8(hidden, t, contexts);
+             ma.out_q     = xq.rows;
+             ma.q8_stride = std::int64_t(q8_bytes(hidden, t));
+@@ -1218,7 +1238,7 @@ struct Executor::Impl {
+         auto* kv = static_cast<float*>(workspace->alloc_bytes(std::size_t(n) * 2 * kvd * 4).data);
+         for (int l = 0; l < contexts; ++l) {
+             const SparkLayer& layer = d.layers[l];
+-            if (c.q8) {
++            if (q8) {
+                 const void* x = static_cast<const std::byte*>(xq.base) + std::size_t(l) * q8_bytes(hidden, t);
+                 vector_f32(x, layer.context_key, t, kv, 2 * kvd, 0);
+                 vector_f32(x, layer.context_value, t, kv, 2 * kvd, kvd);
+@@ -1269,23 +1289,34 @@ struct Executor::Impl {
+         rows.positions = static_cast<const std::int32_t*>(d_positions.p);
+         rows.sequences = static_cast<const std::int32_t*>(d_sequences.p);
+         rows.tokens    = b;
+-        Q8Act x        = alloc_q8(hidden, b);
++        Q8Act x, attn;
++        __nv_bfloat16* xb = nullptr;
++        __nv_bfloat16* attn_bf16 = nullptr;
++        void* act = nullptr;
++        if (d.bf16) {
++            xb = static_cast<__nv_bfloat16*>(
++                workspace->alloc_bytes(std::size_t(b) * hidden * sizeof(__nv_bfloat16)).data);
++            attn_bf16 = static_cast<__nv_bfloat16*>(
++                workspace->alloc_bytes(std::size_t(b) * q * sizeof(__nv_bfloat16)).data);
++        } else {
++            x = alloc_q8(hidden, b);
++            attn = alloc_q8(q, b);
++            act = workspace->alloc_bytes(gguf::vector_activation_bytes(w, b)).data;
++        }
+         auto* qv       = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * q * 4).data);
+         auto* kv       = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * 2 * kvd * 4).data);
+-        Q8Act attn     = alloc_q8(q, b);
+         auto* y        = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * hidden * 4).data);
+         auto* gu       = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * 2 * w * 4).data);
+         auto* mid      = static_cast<__nv_bfloat16*>(workspace->alloc_bytes(std::size_t(b) * w * 2).data);
+-        void* act      = workspace->alloc_bytes(gguf::vector_activation_bytes(w, b)).data;
+         const int splits_sliding = 4;
+         auto* partial = static_cast<float*>(workspace->alloc_bytes(
+             kernels::attention_workspace_floats(b, query_heads,
+                                                 std::max(decode_splits_full, splits_sliding)) * 4).data);
+         for (const SparkLayer& l : d.layers) {
+-            kernels::rms_norm(h, l.attention_norm, hidden, b, deps, nullptr, stream, x.rows);
+-            vector_f32(x.base, l.query, b, qv, q);
+-            vector_f32(x.base, l.key, b, kv, 2 * kvd, 0);
+-            vector_f32(x.base, l.value, b, kv, 2 * kvd, kvd);
++            kernels::rms_norm(h, l.attention_norm, hidden, b, deps, xb, stream, x.rows);
++            product(l.query, x.base, xb, b, qv, q);
++            product(l.key, x.base, xb, b, kv, 2 * kvd);
++            product(l.value, x.base, xb, b, kv, 2 * kvd, kvd);
+             kernels::SparkRotateArgs ra;
+             ra.rows   = rows;
+             ra.x      = qv;
+@@ -1322,16 +1353,17 @@ struct Executor::Impl {
+             aa.splits      = l.cache.full ? decode_splits_full : splits_sliding;
+             aa.uniform     = true;
+             aa.partial     = partial;
++            aa.out         = attn_bf16;
+             aa.out_q       = attn.rows;
+             kernels::attention(aa, stream);
+-            vector_f32(attn.base, l.output, b, y, hidden);
++            product(l.output, attn.base, attn_bf16, b, y, hidden);
+             kernels::add_rows(h, y, hidden, hidden, b, stream);
+-            kernels::rms_norm(h, l.ffn_norm, hidden, b, deps, nullptr, stream, x.rows);
+-            vector_f32(x.base, l.gate, b, gu, 2 * w, 0);
+-            vector_f32(x.base, l.up, b, gu, 2 * w, w);
++            kernels::rms_norm(h, l.ffn_norm, hidden, b, deps, xb, stream, x.rows);
++            product(l.gate, x.base, xb, b, gu, 2 * w);
++            product(l.up, x.base, xb, b, gu, 2 * w, w);
+             kernels::silu_mul(gu, w, b, mid, stream);
+-            gguf::quantize_vector_activation(mid, w, b, nullptr, act, stream);
+-            vector_f32(act, l.down, b, y, hidden);
++            if (act) { gguf::quantize_vector_activation(mid, w, b, nullptr, act, stream); }
++            product(l.down, act, mid, b, y, hidden);
+             kernels::add_rows(h, y, hidden, hidden, b, stream);
+         }
+         auto* final_rows = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * hidden * 4).data);
+@@ -2855,6 +2887,26 @@ struct Executor::Impl {
+             return;
+         }
+         if (!sorted) { routing = gguf::moe_sort_routes(ids, pairs, e, routing_space, stream); }
++        if (p.packed_gate_up.codes) {
++            auto* gu = static_cast<float*>(
++                workspace->alloc_bytes(std::size_t(pairs) * 2 * width * sizeof(float)).data);
++            auto* middle = static_cast<__nv_bfloat16*>(
++                workspace->alloc_bytes(std::size_t(pairs) * width * sizeof(__nv_bfloat16)).data);
++            auto* rows = static_cast<float*>(
++                workspace->alloc_bytes(std::size_t(pairs) * hidden * sizeof(float)).data);
++            const int max_active = std::min(pairs, e);
++            kernels::packed_expert_rows(p.packed_gate_up, 2 * width, hidden, routing.bounds,
++                                        routing.sorted, routing.active, routing.active_count,
++                                        max_active, c.ffn_bf16, k, gu, stream);
++            situ(gu, pairs, pair_scale, middle, stream);
++            kernels::packed_expert_rows(p.packed_down, hidden, width, routing.bounds,
++                                        routing.sorted, routing.active, routing.active_count,
++                                        max_active, middle, 1, rows, stream);
++            ra.moe_rows    = rows;
++            ra.moe_weights = weights;
++            ra.top_k       = k;
++            return;
++        }
+         const bool cpu = cpu_experts && t <= CpuExperts::kMaxTokens && vector;
+         std::optional<ExpertDelivery::Call> call;
+         if (delivery) {
+diff --git a/src/models/inkling2/kernels.cu b/src/models/inkling2/kernels.cu
+index c47813c5ed88d6915b0f58b4275fff55a3854718..bae55e8dd60229d2212322f298073c9d33d71031 100644
+--- a/src/models/inkling2/kernels.cu
++++ b/src/models/inkling2/kernels.cu
+@@ -2654,8 +2654,42 @@ __device__ __forceinline__ void bf16x8(const uint4& v, float (&f)[8]) {
+ // two of them, against the expert's pairs 32 at a time. The pairs' inputs pass through shared
+ // memory 256 columns at a time; lane l multiplies columns [8 l, 8 l + 8) of each, in order, into
+ // one FP32 sum per (row, pair), and the warp adds its lanes' sums.
++__device__ __forceinline__ float expert_e4m3(unsigned code) {
++    const unsigned exponent = (code >> 3) & 15;
++    const unsigned mantissa = code & 7;
++    const float value = exponent ? ldexpf(float(8 + mantissa), int(exponent) - 10)
++                                 : float(mantissa) * 0x1p-9f;
++    return (code & 128) ? -value : value;
++}
++
++template <bool Fp4>
++__device__ __forceinline__ void decode_expert8(PackedExpertRows bank, std::int64_t row,
++                                               int col, int k, float (&values)[8]) {
++    if constexpr (Fp4) {
++        const auto tile = ((row / 128) * (k / 64) + col / 64) * 512;
++        const auto offset = tile + (row % 32) * 16 + (row / 32 % 4) * 4 + col / 16 % 4;
++        const float scale = expert_e4m3(bank.scales[offset]);
++        const auto* codes = bank.codes + (row * k + col) / 2;
++        constexpr float magnitude[] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            const unsigned code = (codes[j / 2] >> (4 * (j % 2))) & 15;
++            const float value = magnitude[code & 7] * scale;
++            values[j] = (code & 8) ? -value : value;
++        }
++    } else {
++        const int exponent = int(bank.scales[row * (k / 32) + col / 32]) - 127;
++        const auto* codes = bank.codes + row * k + col;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            values[j] = ldexpf(expert_e4m3(codes[j]), exponent);
++        }
++    }
++}
++
++template <bool Packed, bool Fp4 = false>
+ __global__ void __launch_bounds__(kBfWarps * 32)
+-    bf16_expert_rows_kernel(const void* const* __restrict__ table, int rows, int k,
++    expert_rows_kernel(const void* const* __restrict__ table, PackedExpertRows bank, int rows, int k,
+                             const std::int32_t* __restrict__ bounds,
+                             const std::int32_t* __restrict__ sorted,
+                             const std::int32_t* __restrict__ active,
+@@ -2666,7 +2700,7 @@ __global__ void __launch_bounds__(kBfWarps * 32)
+     if (int(blockIdx.y) >= *active_count) { return; }
+     const int e     = active[blockIdx.y];
+     const int begin = bounds[e], end = bounds[e + 1];
+-    const auto* w   = static_cast<const __nv_bfloat16*>(table[e]);
++    const auto* w   = Packed ? nullptr : static_cast<const __nv_bfloat16*>(table[e]);
+     const int warp = int(threadIdx.x) >> 5, lane = int(threadIdx.x) & 31;
+     const int row0 = int(blockIdx.x) * kBfRows + warp * kBfRowsPerWarp;
+     __shared__ __align__(16) __nv_bfloat16 xs[kBfPairs][kBfChunk];
+@@ -2692,8 +2726,12 @@ __global__ void __launch_bounds__(kBfWarps * 32)
+ #pragma unroll
+             for (int r = 0; r < kBfRowsPerWarp; ++r) {
+                 const int row = min(row0 + r, rows - 1); // a row past the end is never written
+-                bf16x8(*reinterpret_cast<const uint4*>(w + std::int64_t(row) * k + c + 8 * lane),
+-                       wf[r]);
++                if constexpr (Packed) {
++                    decode_expert8<Fp4>(bank, std::int64_t(e) * rows + row, c + 8 * lane, k, wf[r]);
++                } else {
++                    bf16x8(*reinterpret_cast<const uint4*>(w + std::int64_t(row) * k + c + 8 * lane),
++                           wf[r]);
++                }
+             }
+ #pragma unroll
+             for (int p = 0; p < kBfPairs; ++p) {
+@@ -2715,7 +2753,8 @@ __global__ void __launch_bounds__(kBfWarps * 32)
+ #pragma unroll
+             for (int p = 0; p < kBfPairs; ++p) {
+                 if (p >= n) { break; }
+-                const float v = warp_sum(acc[r][p]);
++                float v = warp_sum(acc[r][p]);
++                if constexpr (Fp4) { v *= bank.multipliers[e]; }
+                 if (lane == 0 && row < rows) { out[std::int64_t(sorted[g + p]) * rows + row] = v; }
+             }
+         }
+@@ -3602,11 +3641,29 @@ void bf16_expert_rows(const void* const* table, int rows, int k, const std::int3
+     }
+     if (max_active <= 0) { return; }
+     ninfer::pdl::launch_arch(dim3(blocks_for(rows, kBfRows), unsigned(max_active)), kBfWarps * 32,
+-                             0, stream, bf16_expert_rows_kernel, table, rows, k, bounds, sorted,
++                             0, stream, expert_rows_kernel<false>, table, PackedExpertRows{}, rows, k, bounds, sorted,
+                              active, active_count, x, x_div, out);
+     check_launch("bf16_expert_rows");
+ }
+ 
++void packed_expert_rows(PackedExpertRows bank, int rows, int k, const std::int32_t* bounds,
++                        const std::int32_t* sorted, const std::int32_t* active,
++                        const std::int32_t* active_count, int max_active,
++                        const __nv_bfloat16* x, int x_div, float* out, cudaStream_t stream) {
++    if (!bank.codes || !bank.scales || rows <= 0 || k <= 0 || x_div <= 0 ||
++        (bank.multipliers ? rows % 128 || k % 64 : k % 32)) {
++        throw std::invalid_argument("inkling2 packed_expert_rows: invalid expert geometry");
++    }
++    if (max_active <= 0) { return; }
++    const dim3 grid(blocks_for(rows, kBfRows), unsigned(max_active));
++    const auto kernel = bank.multipliers ? expert_rows_kernel<true, true>
++                                         : expert_rows_kernel<true, false>;
++    ninfer::pdl::launch_arch(grid, kBfWarps * 32, 0, stream, kernel,
++                            static_cast<const void* const*>(nullptr), bank, rows, k, bounds,
++                            sorted, active, active_count, x, x_div, out);
++    check_launch("packed_expert_rows");
++}
++
+ void bf16_rows_f32(const __nv_bfloat16* table, int k, const std::int32_t* ids, int rows,
+                    float* out, std::int64_t out_stride, cudaStream_t stream) {
+     if (rows <= 0) { return; }
+diff --git a/src/models/inkling2/kernels.h b/src/models/inkling2/kernels.h
+index 29e04150da842c32d29d4ae290119d3e3812cd9d..99b30eb9ca41b4df4fcfb8830b1c7a74cf905a6e 100644
+--- a/src/models/inkling2/kernels.h
++++ b/src/models/inkling2/kernels.h
+@@ -371,6 +371,17 @@ void bf16_expert_rows(const void* const* table, int rows, int k, const std::int3
+                       const std::int32_t* active_count, int max_active, const __nv_bfloat16* x,
+                       int x_div, float* out, cudaStream_t stream);
+ 
++struct PackedExpertRows {
++    const std::uint8_t* codes = nullptr;
++    const std::uint8_t* scales = nullptr;
++    const float* multipliers = nullptr; // NVFP4_MUL; null for E4M3/E8M0 MXFP8.
++};
++
++void packed_expert_rows(PackedExpertRows bank, int rows, int k, const std::int32_t* bounds,
++                        const std::int32_t* sorted, const std::int32_t* active,
++                        const std::int32_t* active_count, int max_active,
++                        const __nv_bfloat16* x, int x_div, float* out, cudaStream_t stream);
++
+ // Rows ids[0, rows) of a BF16 table [*][k] as FP32 rows `out_stride` apart, exactly.
+ void bf16_rows_f32(const __nv_bfloat16* table, int k, const std::int32_t* ids, int rows,
+                    float* out, std::int64_t out_stride, cudaStream_t stream);
+diff --git a/src/models/inkling2/model.cpp b/src/models/inkling2/model.cpp
+index eb9231b636594068743beed17c40b6ae0c57bf83..89459d7549f83e055ad57bac77dfdfbb9af6f881 100644
+--- a/src/models/inkling2/model.cpp
++++ b/src/models/inkling2/model.cpp
+@@ -6,6 +6,8 @@
+ #include "core/tensor_split.h"
+ #include "core/weight_view.h"
+ #include "models/expert_parallel.h"
++#include "models/inkling2/native_weights.h"
++#include "models/qwen3_5/frontend/processor.h"
+ #include "models/qwen3_5/frontend/tokenizer.h"
+ #include "models/qwen3_5/load/bindings.h"
+ 
+@@ -170,11 +172,18 @@ bool is_inkling2(const artifact::Reader& reader) {
+ }
+ 
+ bool has_vision(const artifact::Reader& reader) {
+-    return is_inkling2(reader) && component_is(reader, "vision", "Inkling2VisionModel");
++    if (!is_inkling2(reader)) { return false; }
++    if (component_is(reader, "vision", "Inkling2VisionModel")) { return true; }
++    const auto& components = reader.directory().components;
++    const auto vision = components.find("vision");
++    return components.at("text").config.value("model_type", "") == "inkling2_text" &&
++           vision != components.end() && vision->second.target == "text" &&
++           vision->second.config.value("model_type", "") == "inkling2_vision";
+ }
+ 
+ bool has_dspark(const artifact::Reader& reader) {
+-    return is_inkling2(reader) && component_is(reader, "dspark", "Inkling2DSpark");
++    return is_inkling2(reader) && (component_is(reader, "dspark", "Inkling2DSpark") ||
++                                  component_is(reader, "dspark", "Inkling2DSparkDraftModel"));
+ }
+ 
+ bool has_dflash2(const artifact::Reader& reader) {
+@@ -187,6 +196,12 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
+         throw artifact::ArtifactError("the artifact's text component is not Inkling2ForCausalLM");
+     }
+     TextConfig config = parse_text_config(reader.directory().component("text").config);
++    const bool native = reader.directory().component("text").config.value("model_type", "") ==
++                        "inkling2_text";
++    if (native && (options.experts != ExpertResidency::Device || !options.expert_split.empty())) {
++        throw std::invalid_argument("native Inkling 2 currently requires single-device resident "
++                                    "expert weights");
++    }
+     if (int(options.dspark) + int(options.dflash2) + int(!options.dspine.empty()) > 1) {
+         throw std::invalid_argument("Inkling 2 drafts with one drafter: its DSpark or DFlash2 "
+                                     "drafter or a DSpine drafter");
+@@ -211,6 +226,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
+     artifact::Binder binder(reader);
+     FrontendResources resources = bind_resources(binder, config, vision);
+     Bindings b(binder);
++    NativeBindings native_bindings(b);
+     const bool offload = options.experts != ExpertResidency::Device;
+     // Expert parallelism: rank r holds experts [ends[r], ends[r + 1]) of every layer.
+     std::vector<std::uint64_t> ends;
+@@ -240,6 +256,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
+         return b.direct(name, std::move(shape), QType::FP32);
+     };
+     TextWeights weights;
++    if (native) {
++        weights = native_bindings.text(config);
++    } else {
+     weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h});
+     weights.embedding_norm  = vector("text/embedding_norm", {h});
+     weights.output_head     = b.parameter("text/output_head", {config.vocab_size, h},
+@@ -337,11 +356,24 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
+         }
+         weights.layers.push_back(std::move(layer));
+     }
++    }
+     std::optional<VisionConfig> vision_config;
+     std::optional<VisionWeights> vision_weights;
+     if (vision) {
++        std::optional<std::uint32_t> image_token;
++        if (native) {
++            const auto ids = resources.tokenizer->encode(
++                qwen3_5::frontend::kInklingMediaPads.image);
++            if (ids.size() != 1 || !resources.tokenizer->is_special_token(ids.front())) {
++                throw artifact::ArtifactError("Inkling 2 native vision: missing image token");
++            }
++            image_token = static_cast<std::uint32_t>(ids.front());
++        }
+         const VisionConfig& vc = vision_config.emplace(
+-            parse_vision_config(reader.directory().component("vision").config, config));
++            parse_vision_config(reader.directory().component("vision").config, config, image_token));
++        if (native) {
++            vision_weights = native_bindings.vision(vc, options.vision);
++        } else {
+         const auto residency = options.vision == VisionPlacement::Pinned
+                                    ? artifact::Residency::Pinned : artifact::Residency::Device;
+         const std::uint64_t vh = vc.hidden_size, vw = vc.intermediate_size;
+@@ -388,12 +420,16 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
+             layer.mlp_scale = vector(p + "mlp_scale", {vh});
+             v.layers.push_back(layer);
+         }
++        }
+     }
+     std::optional<DSparkConfig> dspark_config;
+     std::optional<DSparkWeights> dspark;
+     if (options.dspark) {
+         const DSparkConfig& dc = dspark_config.emplace(
+             parse_dspark_config(reader.directory().component("dspark").config, config));
++        if (native) {
++            dspark = native_bindings.dspark(config, dc);
++        } else {
+         const std::uint64_t dq  = std::uint64_t(dc.num_attention_heads) * dc.head_dim;
+         const std::uint64_t dkv = std::uint64_t(dc.num_key_value_heads) * dc.head_dim;
+         const std::uint64_t rank = dc.markov_rank;
+@@ -439,6 +475,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
+             for (const WeightId id : {layer.output, layer.down}) { tail(b, id); }
+             dw.layers.push_back(layer);
+         }
++        }
+     }
+     // The DFlash2 drafter on rank 0: its projections in the formats the converter chose, its
+     // norms, convolution bases and the selector's codebooks BF16.
+@@ -525,6 +562,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
+     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),
+                                                   std::move(bound), std::move(resources),
+                                                   std::move(info), std::move(backing)));
++    if (native) {
++        model->native_weight_storage_ = native_bindings.upload(model->bound_);
++        model->native_expert_banks_ = std::move(native_bindings.experts);
++    }
+     model->expert_residency_ = options.experts;
+     model->expert_split_     = options.expert_split;
+     model->expert_banks_     = std::move(expert_banks);
+diff --git a/src/models/inkling2/model.h b/src/models/inkling2/model.h
+index a88b6e32b27f4385339b710a202716df1e42f802..f2a5afac64b09c997713ae82f736a25f4fa741ab 100644
+--- a/src/models/inkling2/model.h
++++ b/src/models/inkling2/model.h
+@@ -97,6 +97,15 @@ struct ExpertBanks {
+     ExpertDeliveryLayer delivery;
+ };
+ 
++struct NativeExpertBank {
++    artifact::ObjectHandle gate_up, down;
++};
++
++struct NativeWeightStorage {
++    DeviceBuffer data;
++    std::vector<WeightParent> parents;
++};
++
+ // The vision tower: BF16 matrices, FP32 vectors and the learned rows.
+ struct VisionLayerWeights {
+     WeightId attention_norm, attention_norm_bias, query, query_bias, key, key_bias, value,
+@@ -169,6 +178,11 @@ public:
+     [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> expert_range(std::size_t rank) const;
+     // Host or disk experts: one bank per stored layer, in layer order.
+     [[nodiscard]] std::span<const ExpertBanks> expert_banks() const noexcept { return expert_banks_; }
++    [[nodiscard]] bool native_experts() const noexcept { return !native_expert_banks_.empty(); }
++    [[nodiscard]] const WeightParent& native_expert(std::size_t layer, bool down) const {
++        const auto& bank = native_expert_banks_.at(layer);
++        return backing_.device_parent(down ? bank.down : bank.gate_up);
++    }
+     [[nodiscard]] std::uint64_t expert_pinned_bytes() const noexcept {
+         std::uint64_t bytes = 0;
+         for (const auto& bank : expert_banks_) {
+@@ -214,8 +228,15 @@ public:
+     [[nodiscard]] ops::WeightInput input(WeightId id) const;
+     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
+     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
+-    [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
+-        return backing_.stats();
++    [[nodiscard]] artifact::MaterializationStats storage_stats() const {
++        auto stats = backing_.stats();
++        stats.device_capacity_bytes += native_weight_storage_.data.bytes;
++        stats.h2d_bytes += native_weight_storage_.data.bytes;
++        if (native_weight_storage_.data.bytes != 0) {
++            stats.device_capacity_by_rank.at(0) += native_weight_storage_.data.bytes;
++            ++stats.device_object_count;
++        }
++        return stats;
+     }
+ 
+ private:
+@@ -225,6 +246,7 @@ private:
+           FrontendResources resources, InstanceInfo info, artifact::MaterializedArtifact backing);
+ 
+     artifact::MaterializedArtifact backing_;
++    NativeWeightStorage native_weight_storage_;
+     TextConfig config_;
+     TextWeights weights_;
+     std::vector<BoundWeight> bound_;
+@@ -233,6 +255,7 @@ private:
+     ExpertResidency expert_residency_ = ExpertResidency::Device;
+     std::vector<double> expert_split_;
+     std::vector<ExpertBanks> expert_banks_;
++    std::vector<NativeExpertBank> native_expert_banks_;
+     std::vector<std::filesystem::path> expert_files_;
+     std::optional<VisionConfig> vision_config_;
+     std::optional<VisionWeights> vision_;
+diff --git a/src/models/inkling2/native_weights.cpp b/src/models/inkling2/native_weights.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7356a65e4b17a6769f2dad58e980076f0c15d297
+--- /dev/null
++++ b/src/models/inkling2/native_weights.cpp
+@@ -0,0 +1,384 @@
++#include "models/inkling2/native_weights.h"
++
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <cstring>
++
++namespace ninfer::models::inkling2 {
++namespace {
++
++using artifact::ArtifactError;
++using artifact::Residency;
++using artifact::Shape;
++
++artifact::Binding slice(const artifact::Binding& binding, std::uint64_t start,
++                        std::uint64_t count) {
++    if (start > binding.elements || count > binding.elements - start) {
++        throw ArtifactError("Inkling 2 native operand slice exceeds its binding");
++    }
++    artifact::Binding result;
++    result.elements = count;
++    for (const auto& part : binding.parts) {
++        const auto size = part.end - part.begin;
++        if (start >= size) {
++            start -= size;
++            continue;
++        }
++        const auto take = std::min(count, size - start);
++        result.parts.push_back({part.object, part.begin + start, part.begin + start + take});
++        count -= take;
++        if (!count) { return result; }
++        start = 0;
++    }
++    throw ArtifactError("Inkling 2 native operand binding is incomplete");
++}
++
++std::vector<float> to_floats(const artifact::HostValues& words) {
++    std::vector<float> result(words.elements);
++    if (words.format == QType::FP32) {
++        std::memcpy(result.data(), words.data.data(), words.data.size());
++    } else if (words.format == QType::BF16) {
++        for (std::size_t i = 0; i < result.size(); ++i) {
++            std::uint16_t bits;
++            std::memcpy(&bits, words.data.data() + i * sizeof(bits), sizeof(bits));
++            result[i] = std::bit_cast<float>(std::uint32_t(bits) << 16);
++        }
++    } else {
++        throw ArtifactError("Inkling 2 native vector requires BF16 or FP32");
++    }
++    return result;
++}
++
++void check_use(artifact::Binder& b, const std::string& name, const std::string& input,
++               bool allow_a8 = false) {
++    const auto& contract = b.use(name, input);
++    if (!contract.activation_policy || !contract.auxiliaries.empty() ||
++        (*contract.activation_policy != artifact::ActivationPolicy::A16Only &&
++         !(allow_a8 && *contract.activation_policy == artifact::ActivationPolicy::AllowA8))) {
++        throw ArtifactError(name + ": unsupported native projection Use " + input);
++    }
++}
++
++} // namespace
++
++std::vector<float> NativeBindings::floats(const std::string& name, const Shape& shape) {
++    const auto reference = b_.binder.parameter(name, shape, Residency::Values);
++    return to_floats(b_.binder.values(reference.binding));
++}
++
++WeightId NativeBindings::store(const std::string& name, Shape shape,
++                               std::span<const float> values) {
++    auto geometry = weight_geometry(QType::FP32, QuantLayout::Contiguous, shape);
++    const auto payload = std::as_bytes(values);
++    if (payload.size() != geometry.bytes) {
++        throw ArtifactError(name + ": incorrect native derived operand size");
++    }
++    const auto offset = artifact::align_up(bytes_.size(), geometry.alignment, name);
++    bytes_.resize(offset);
++    bytes_.insert(bytes_.end(), payload.begin(), payload.end());
++    const WeightId id{b_.weights.size()};
++    qwen3_5::loading::PendingWeight pending;
++    pending.reference = {name, std::move(shape), {}, Residency::Values, {}};
++    b_.weights.push_back(std::move(pending));
++    derived_.push_back({id, std::size_t(offset), std::move(geometry)});
++    return id;
++}
++
++WeightId NativeBindings::fp32(const std::string& name, const Shape& shape) {
++    return store(name, shape, floats(name, shape));
++}
++
++WeightId NativeBindings::transpose(const std::string& name, std::uint64_t rows,
++                                  std::uint64_t columns) {
++    const auto source = floats(name, {rows, columns});
++    std::vector<float> result(source.size());
++    for (std::uint64_t row = 0; row < rows; ++row) {
++        for (std::uint64_t col = 0; col < columns; ++col) {
++            result[col * rows + row] = source[row * columns + col];
++        }
++    }
++    return store(name, {columns, rows}, result);
++}
++
++WeightId NativeBindings::prefix_bf16(const std::string& name, std::uint64_t rows,
++                                    std::uint64_t used_rows, std::uint64_t width) {
++    const auto ref = b_.binder.parameter(name, {rows, width}, Residency::Values, QType::BF16);
++    auto view = b_.binder.binding(name, slice(ref.binding, 0, used_rows * width),
++                                  {used_rows, width}, Residency::Device, QType::BF16);
++    const WeightId id{b_.weights.size()};
++    qwen3_5::loading::PendingWeight pending;
++    pending.reference = std::move(view);
++    b_.weights.push_back(std::move(pending));
++    return id;
++}
++
++artifact::ObjectHandle NativeBindings::expert_bank(
++    const std::string& p, std::uint64_t e, std::uint64_t w, std::uint64_t h,
++    std::uint32_t passes, bool down) {
++    const std::string name = p + (down ? "down" : "gate");
++    const auto shape = down ? Shape{e, h, w} : Shape{e, w, h};
++    const auto ref = b_.binder.parameter(name, shape, Residency::Values);
++    const auto object = ref.binding.parts.front().object;
++    const auto& geometry = b_.binder.geometry(object);
++    const bool mxfp8 = geometry.format == QType::MXFP8;
++    if (geometry.format != QType::NVFP4_MUL && !mxfp8) {
++        throw ArtifactError(name + ": expected a native NVFP4_MUL or MXFP8 bank");
++    }
++    if (geometry.shape != (down ? shape : Shape{e, 2 * w, h})) {
++        throw ArtifactError(name + ": native expert parent shape mismatch");
++    }
++    const auto input = p.substr(0, p.size() - std::string_view("moe/experts/").size()) +
++                       (down ? "mlp_act_p" : "mlp_in_p");
++    const auto check = [&](const auto& parameter, const auto& binding, std::uint64_t skip) {
++        const auto span = down ? h * w : w * h;
++        const bool whole = down && binding.parts.size() == 1;
++        if (!whole && binding.parts.size() != e) {
++            throw ArtifactError(parameter + ": unexpected native expert ranges");
++        }
++        for (std::size_t i = 0; i < binding.parts.size(); ++i) {
++            const auto& part = binding.parts[i];
++            const auto begin = (down ? i : 2 * i + skip) * span;
++            const auto end = whole ? geometry.elements : begin + span;
++            if (part.object != object || part.begin != begin || part.end != end) {
++                throw ArtifactError(parameter + ": native expert layout is not gate-then-up");
++            }
++        }
++        for (std::uint32_t pass = 0; pass < passes; ++pass) {
++            check_use(b_.binder, parameter, input + std::to_string(pass), mxfp8);
++        }
++    };
++    check(name, ref.binding, 0);
++    if (!down) {
++        const auto up = b_.binder.parameter(p + "up", shape, Residency::Values);
++        check(up.name, up.binding, 1);
++    }
++    b_.binder.require_device(object);
++    return object;
++}
++
++TextWeights NativeBindings::text(const TextConfig& c) {
++    const std::uint64_t h = c.hidden_size, d = c.head_dim, heads = c.num_attention_heads;
++    const std::uint64_t q = heads * d, k = c.num_key_value_heads * d;
++    const std::uint64_t w = c.moe_intermediate_size, e = c.num_experts, taps = c.conv_taps;
++    TextWeights text;
++    text.token_embedding = b_.direct("text/token_embedding", {c.vocab_size, h});
++    text.embedding_norm = fp32("text/embed_norm", {h});
++    text.output_head = b_.parameter("text/output_head", {c.vocab_size, h},
++                                     {"text/final_hidden"}, QType::BF16);
++    text.final_norm = fp32("text/final_norm", {h});
++    text.output_mix = fp32("text/output_query", {h});
++    for (std::uint32_t i = 0; i < c.num_hidden_layers; ++i) {
++        const auto p = "text/layers/" + std::to_string(i) + "/";
++        const auto a = p + "attention/";
++        const auto passes = c.core(i) ? c.num_passes : 1;
++        const bool full = c.full_attention[i];
++        const auto mat = [&](const char* role, Shape shape, const char* input) {
++            const auto name = a + role;
++            const auto stem = p + input + "_p";
++            for (std::uint32_t pass = 0; pass < passes; ++pass) {
++                check_use(b_.binder, name, stem + std::to_string(pass));
++            }
++            return b_.parameter(name, std::move(shape), {stem + "0"}, QType::BF16);
++        };
++        LayerWeights layer;
++        auto& at = layer.attention;
++        at.query = mat("query", {q, h}, "attention_q_input");
++        at.gate = mat("output_gate", {q, h}, "attention_q_input");
++        at.relative = mat("relative", {heads * c.relative_width, h}, "attention_q_input");
++        at.key = mat("key", {k, h}, "attention_k_input");
++        at.value = mat("value", {k, h}, "attention_v_input");
++        at.output = mat("output", {h, q}, "attention_output");
++        at.sinks = fp32(a + "sink", {heads, h});
++        at.query_clip = fp32(a + "q_scale", {heads, d});
++        at.relative_clip = fp32(a + "r_scale", {heads, c.relative_width});
++        const auto distances = floats(a + "rel_logits_proj", {c.relative_extent, c.relative_width});
++        const auto extent = full ? c.relative_extent : c.sliding_window;
++        at.distances = store(a + "rel_logits_proj", {extent, c.relative_width},
++                              std::span(distances).first(extent * c.relative_width));
++        at.key_conv = transpose(a + "k_conv", taps, k);
++        at.value_conv = transpose(a + "v_conv", taps, k);
++        at.output_conv = transpose(a + "short_conv", taps, h);
++        if (full) {
++            const auto norms = floats(a + "input_norm", {3, h});
++            at.query_norm = store(a + "query_norm", {h}, std::span(norms).first(h));
++            at.key_norm = store(a + "key_norm", {h}, std::span(norms).subspan(h, h));
++            at.value_norm = store(a + "value_norm", {h}, std::span(norms).subspan(2 * h, h));
++            at.key_taps = fp32(a + "k_conv_proj", {taps * c.num_key_value_heads, h});
++            at.value_taps = fp32(a + "v_conv_proj", {taps * c.num_key_value_heads, h});
++        } else {
++            at.input_norm = fp32(a + "input_norm", {h});
++        }
++        if (i > 0) {
++            layer.attention_mix = fp32(a + "attn_res_query", full ? Shape{3, h} : Shape{h});
++        }
++        layer.ffn_mix = fp32(p + "mlp/attn_res_query", {h});
++        layer.ffn_norm = fp32(p + "mlp/input_norm", {h});
++        for (std::uint32_t pass = 0; pass < passes; ++pass) {
++            check_use(b_.binder, p + "moe/router", p + "mlp_in_p" + std::to_string(pass));
++        }
++        layer.moe.router = fp32(p + "moe/router", {e, h});
++        layer.moe.router_bias = fp32(p + "moe/correction_bias", {e});
++        layer.moe.output_conv = transpose(p + "mlp/short_conv", taps, h);
++        experts.push_back({expert_bank(p + "moe/experts/", e, w, h, passes, false),
++                           expert_bank(p + "moe/experts/", e, w, h, passes, true)});
++        if (c.core(i)) {
++            const auto root = p + "loop/";
++            auto& loop = layer.loop.emplace();
++            const std::uint64_t r = c.gate_rank, step = 2 * h * r;
++            loop.queries = fp32(root + "message_queries", {4, h});
++            const auto down = floats(root + "attn_kv_down", {3, r, 2 * h});
++            const auto up = floats(root + "attn_kv_up", {3, 2 * h, r});
++            const auto mlp_down = floats(root + "mlp_down", {1, r, 2 * h});
++            const auto mlp_up = floats(root + "mlp_up", {1, 2 * h, r});
++            for (std::size_t j = 0; j < loop.controllers.size(); ++j) {
++                auto& ctl = loop.controllers[j];
++                const auto lower = j == 3 ? std::span(mlp_down) : std::span(down).subspan(j * step, step);
++                const auto upper = j == 3 ? std::span(mlp_up) : std::span(up).subspan(j * step, step);
++                const auto name = root + std::to_string(j) + "/";
++                ctl.down = store(name + "down", {r, 2 * h}, lower);
++                ctl.gain = store(name + "gain", {h, r}, upper.first(h * r));
++                ctl.forget = store(name + "forget", {h, r}, upper.last(h * r));
++            }
++        }
++        text.layers.push_back(std::move(layer));
++    }
++    return text;
++}
++
++VisionWeights NativeBindings::vision(const VisionConfig& c, VisionPlacement placement) {
++    const std::uint64_t h = c.hidden_size, w = c.intermediate_size, grid = c.posemb_grid;
++    const auto residency = placement == VisionPlacement::Pinned ? Residency::Pinned
++                                                                 : Residency::Device;
++    const auto mat = [&](const std::string& name, Shape shape, const std::string& input) {
++        check_use(b_.binder, name, input);
++        return b_.parameter(name, std::move(shape), {input}, QType::BF16, residency);
++    };
++    VisionWeights out;
++    out.patch_embedding = mat("vision/patch_embedding", {h, c.patch_features()},
++                              "vision/patch_input");
++    out.class_embedding = fp32("vision/class_embedding", {h});
++    out.class_position = fp32("vision/cls_position_embedding", {h});
++    out.positions = fp32("vision/position_embedding", {grid * grid, h});
++    out.pre_norm = fp32("vision/pre_norm_weight", {h});
++    out.pre_norm_bias = fp32("vision/pre_norm_bias", {h});
++    out.projector_up = mat("vision/projector/in", {c.projection_hidden, c.merged_features()},
++                           "vision/projector/input");
++    out.projector_out = mat("vision/projector/out", {c.text_hidden_size, c.projection_hidden},
++                            "vision/projector/activation");
++    for (std::uint32_t i = 0; i < c.num_hidden_layers; ++i) {
++        const auto p = "vision/layers/" + std::to_string(i) + "/";
++        const auto a = p + "attention/";
++        VisionLayerWeights layer;
++        layer.attention_norm = fp32(p + "ln_1_weight", {h});
++        layer.attention_norm_bias = fp32(p + "ln_1_bias", {h});
++        layer.query = mat(a + "query", {h, h}, p + "attention_input");
++        layer.key = mat(a + "key", {h, h}, p + "attention_input");
++        layer.value = mat(a + "value", {h, h}, p + "attention_input");
++        layer.query_bias = fp32(a + "query_bias", {h});
++        layer.key_bias = fp32(a + "key_bias", {h});
++        layer.value_bias = fp32(a + "value_bias", {h});
++        layer.output = mat(a + "output", {h, h}, p + "attention_output");
++        layer.output_bias = fp32(a + "output_bias", {h});
++        layer.attention_scale = fp32(p + "ls_1_gamma", {h});
++        layer.mlp_norm = fp32(p + "ln_2_weight", {h});
++        layer.mlp_norm_bias = fp32(p + "ln_2_bias", {h});
++        layer.up = mat(p + "mlp/fc1", {w, h}, p + "mlp_input");
++        layer.up_bias = fp32(p + "mlp/fc1_bias", {w});
++        layer.down = mat(p + "mlp/fc2", {h, w}, p + "mlp_activation");
++        layer.down_bias = fp32(p + "mlp/fc2_bias", {h});
++        layer.mlp_scale = fp32(p + "ls_2_gamma", {h});
++        out.layers.push_back(layer);
++    }
++    return out;
++}
++
++DSparkWeights NativeBindings::dspark(const TextConfig& text, const DSparkConfig& c) {
++    const std::uint64_t h = text.hidden_size, d = c.head_dim, r = c.markov_rank;
++    const std::uint64_t q = c.num_attention_heads * d, k = c.num_key_value_heads * d;
++    const std::uint64_t i = c.intermediate_size, rows = 3 * r, v = text.unpadded_vocab_size;
++    const std::string m = "dspark/markov/";
++    const auto shared = [&](const std::string& role, const Shape& shape) {
++        const auto target = b_.binder.parameter("text/" + role, shape, Residency::Values);
++        const auto draft = b_.binder.parameter("dspark/" + role, shape, Residency::Values);
++        const auto same = [](const auto& a, const auto& b) {
++            return a.object == b.object && a.begin == b.begin && a.end == b.end;
++        };
++        if (!std::equal(target.binding.parts.begin(), target.binding.parts.end(),
++                        draft.binding.parts.begin(), draft.binding.parts.end(), same)) {
++            throw ArtifactError(draft.name + ": expected to share the text binding");
++        }
++    };
++    shared("token_embedding", {text.vocab_size, h});
++    shared("embed_norm", {h});
++    shared("output_head", {text.vocab_size, h});
++    check_use(b_.binder, "dspark/output_head", "dspark/final_hidden");
++    DSparkWeights out;
++    out.mix = fp32("dspark/fuse_alpha", {c.num_hidden_layers + 1, c.target_visits.size()});
++    out.context_norm = fp32(m + "dflare_norm", {h});
++    out.final_norm = fp32("dspark/final_norm", {h});
++    out.mask_embedding = fp32("dspark/mask_embed", {h});
++    out.markov_embed = prefix_bf16(m + "w1_embed", text.vocab_size, v, r);
++    out.markov_out = prefix_bf16(m + "fold_weight", text.vocab_size, v, r);
++    const auto bias = floats(m + "fold_bias", {text.vocab_size});
++    out.markov_out_bias = store(m + "fold_bias", {v}, std::span(bias).first(v));
++    check_use(b_.binder, m + "w_recurrent", m + "recurrent_input");
++    check_use(b_.binder, m + "w_hidden", m + "hidden_input");
++    check_use(b_.binder, m + "w_frnn", m + "frnn_input");
++    check_use(b_.binder, m + "fold_weight", m + "latent");
++    const auto recurrent = floats(m + "w_recurrent", {rows, 2 * r});
++    const auto hidden = floats(m + "w_hidden", {rows, h});
++    const auto frnn = floats(m + "w_frnn", {rows, h});
++    std::vector<float> joint;
++    joint.reserve(rows * (2 * r + 2 * h));
++    for (std::uint64_t row = 0; row < rows; ++row) {
++        joint.insert(joint.end(), recurrent.data() + row * 2 * r,
++                     recurrent.data() + (row + 1) * 2 * r);
++        joint.insert(joint.end(), hidden.data() + row * h, hidden.data() + (row + 1) * h);
++        joint.insert(joint.end(), frnn.data() + row * h, frnn.data() + (row + 1) * h);
++    }
++    out.joint = store(m + "joint", {rows, 2 * r + 2 * h}, joint);
++    out.joint_bias = fp32(m + "rnn_bias", {rows});
++    for (std::uint32_t layer = 0; layer < c.num_hidden_layers; ++layer) {
++        const auto p = "dspark/layers/" + std::to_string(layer) + "/";
++        const auto a = p + "attention/";
++        const auto mat = [&](const std::string& name, Shape shape, const std::string& input) {
++            check_use(b_.binder, name, input);
++            return b_.parameter(name, std::move(shape), {input}, QType::BF16);
++        };
++        DSparkLayerWeights w;
++        w.context_norm = fp32(p + "dflare_norm", {h});
++        w.attention_norm = fp32(p + "input_norm", {h});
++        w.ffn_norm = fp32(p + "post_attention_norm", {h});
++        w.query = mat(a + "query", {q, h}, p + "attention_input");
++        w.key = mat(a + "key", {k, h}, p + "attention_input");
++        w.value = mat(a + "value", {k, h}, p + "attention_input");
++        w.output = mat(a + "output", {h, q}, p + "attention_output");
++        w.context_key = mat(a + "context_key", {k, h}, p + "context_input");
++        w.context_value = mat(a + "context_value", {k, h}, p + "context_input");
++        w.query_norm = fp32(a + "query_norm", {d});
++        w.key_norm = fp32(a + "key_norm", {d});
++        w.context_key_norm = fp32(a + "context_key_norm", {d});
++        w.gate = mat(p + "mlp/gate", {i, h}, p + "mlp_input");
++        w.up = mat(p + "mlp/up", {i, h}, p + "mlp_input");
++        w.down = mat(p + "mlp/down", {h, i}, p + "mlp_product");
++        out.layers.push_back(w);
++    }
++    return out;
++}
++
++NativeWeightStorage NativeBindings::upload(std::vector<BoundWeight>& resolved) {
++    NativeWeightStorage result{DeviceBuffer(bytes_.size()), {}};
++    result.data.copy_from_host(bytes_.data(), bytes_.size());
++    result.parents.reserve(derived_.size());
++    for (auto& entry : derived_) {
++        const auto count = entry.geometry.elements;
++        const auto* base = static_cast<const std::byte*>(result.data.p) + entry.offset;
++        auto& parent = result.parents.emplace_back(std::move(entry.geometry), base, 0.0f,
++                                                    std::nullopt);
++        resolved.at(entry.id.index).view.parts.push_back({&parent, 0, count});
++    }
++    return result;
++}
++
++} // namespace ninfer::models::inkling2
+diff --git a/src/models/inkling2/native_weights.h b/src/models/inkling2/native_weights.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffbb4b31bd1e35211a3df8e7a0d20f5ea3b0380a
+--- /dev/null
++++ b/src/models/inkling2/native_weights.h
+@@ -0,0 +1,42 @@
++#pragma once
++
++#include "models/inkling2/model.h"
++#include "models/qwen3_5/load/bindings.h"
++
++namespace ninfer::models::inkling2 {
++
++// Normalize the small dense operands to the existing executor contract, without changing the
++// artifact or expanding the expert banks. Also usable with a cold Reader and no CUDA device.
++class NativeBindings {
++public:
++    explicit NativeBindings(qwen3_5::loading::Bindings& bindings) : b_(bindings) {}
++
++    TextWeights text(const TextConfig& config);
++    VisionWeights vision(const VisionConfig& config, VisionPlacement placement);
++    DSparkWeights dspark(const TextConfig& text, const DSparkConfig& config);
++    NativeWeightStorage upload(std::vector<BoundWeight>& resolved);
++
++    std::vector<NativeExpertBank> experts;
++
++private:
++    struct Derived {
++        WeightId id;
++        std::size_t offset;
++        WeightGeometry geometry;
++    };
++    std::vector<float> floats(const std::string& name, const artifact::Shape& shape);
++    WeightId store(const std::string& name, artifact::Shape shape, std::span<const float> values);
++    WeightId fp32(const std::string& name, const artifact::Shape& shape);
++    WeightId transpose(const std::string& name, std::uint64_t rows, std::uint64_t columns);
++    WeightId prefix_bf16(const std::string& name, std::uint64_t rows,
++                         std::uint64_t used_rows, std::uint64_t width);
++    artifact::ObjectHandle expert_bank(const std::string& prefix, std::uint64_t experts,
++                                        std::uint64_t width, std::uint64_t hidden,
++                                        std::uint32_t passes, bool down);
++
++    qwen3_5::loading::Bindings& b_;
++    std::vector<std::byte> bytes_;
++    std::vector<Derived> derived_;
++};
++
++} // namespace ninfer::models::inkling2
+diff --git a/src/models/inkling2/sources.cmake b/src/models/inkling2/sources.cmake
+index 4d47c7c8b3b94899a3387e4f03744a4b6743f800..40ba6a204c0bb1b357b34409731f5479e84eb753 100644
+--- a/src/models/inkling2/sources.cmake
++++ b/src/models/inkling2/sources.cmake
+@@ -1,6 +1,7 @@
+ target_sources(ninfer_model_loading PRIVATE
+   "${CMAKE_CURRENT_LIST_DIR}/config.cpp"
+   "${CMAKE_CURRENT_LIST_DIR}/model.cpp"
++  "${CMAKE_CURRENT_LIST_DIR}/native_weights.cpp"
+ )
+ add_library(ninfer_inkling2_kvmem_history STATIC "${CMAKE_CURRENT_LIST_DIR}/kvmem_history.cpp")
+ ninfer_internal_includes(ninfer_inkling2_kvmem_history)
+diff --git a/src/models/qwen3_5/frontend/frontend.cpp b/src/models/qwen3_5/frontend/frontend.cpp
+index cf4da9a5f8b1c971bd52bcdcf6a545170c002576..fea0015ef85c1ce34936afbe3a580a18b5ee67ca 100644
+--- a/src/models/qwen3_5/frontend/frontend.cpp
++++ b/src/models/qwen3_5/frontend/frontend.cpp
+@@ -294,6 +294,22 @@ fi::InklingMediaOptions inkling_media_options(const FrontendResources& resources
+                    return x.is_number() && x.get<double>() == expected;
+                });
+     };
++    if (config.value("processor_class", "") == "Inkling2Processor" &&
++        image.value("image_processor_type", "") == "Inkling2ImageProcessor") {
++        const auto& size = require_object(image, "size", kResource);
++        const int cell = out.patch * out.merge;
++        const double scale = image.value("rescale_factor", 0.0);
++        if (require_integer(size, "width", kResource) != cell ||
++            require_integer(size, "height", kResource) != cell ||
++            !image.value("do_convert_rgb", false) || !image.value("do_rescale", false) ||
++            !image.value("do_normalize", false) ||
++            scale < 1.0 / 255.0 - 1e-9 || scale > 1.0 / 255.0 + 1e-9 ||
++            !values("image_mean", 0.5) || !values("image_std", 0.5) ||
++            config.value("image_token", "") != fi::kInklingMediaPads.image) {
++            throw std::invalid_argument("native Inkling 2 processor_config.json is incompatible");
++        }
++        return out;
++    }
+     if (require_integer(image, "patch_size", kResource) != out.patch ||
+         require_integer(image, "merge_size", kResource) != out.merge ||
+         !image.contains("pad_value") || !image.at("pad_value").is_number() ||
+diff --git a/src/runtime/engine/inkling2_core.cpp b/src/runtime/engine/inkling2_core.cpp
+index d7565b6bddc9ad4ddae4606dce1c400ae0adeacb..ea12d548843c167c2068fcdf2f0118a6a9628f34 100644
+--- a/src/runtime/engine/inkling2_core.cpp
++++ b/src/runtime/engine/inkling2_core.cpp
+@@ -1548,9 +1548,13 @@ struct Inkling2Core::Impl {
+         }
+     }
+ 
+-    // The shortest remaining prompt first, so a short or cached request is not held behind a
+-    // long one; ties go to the earlier request.
+-    static bool prefills_before(const Request& a, const Request& b) {
++    // A managed prompt can take minutes. Rotate its chunks among active sequences so one
++    // long prompt cannot leave the other sequences beyond their progress deadline.
++    // Outside KVMem, prefer the shortest remaining prompt, then the earlier request.
++    bool prefills_before(const Request& a, const Request& b) const {
++        if (managed_memory && a.progress != b.progress) {
++            return a.progress < b.progress;
++        }
+         const auto left = [](const Request& r) {
+             const std::size_t n = r.prompt_tokens.size();
+             return n - std::min<std::size_t>(r.prefilled, n);
+@@ -1847,6 +1851,7 @@ struct Inkling2Core::Impl {
+         result.thinking                        = r.output.thinking_stats();
+         result.bad_words                       = r.output.bad_words_stats();
+         result.thinking.post_thinking_sampling = r.post_thinking;
++        result.computed_prompt_tokens         = r.prefill_counted;
+         result.reused_prompt_tokens            = r.reused;
+         result.prefix_reuse_path               = r.reuse_path;
+         result.branches                        = std::move(r.branch_results);
+diff --git a/src/runtime/engine/model_instance.cpp b/src/runtime/engine/model_instance.cpp
+index 8619600d0797afcc2c23b5efe44b3bab0aaee5dd..92678c00263f013d6ba95cb6334f3015cf81cff0 100644
+--- a/src/runtime/engine/model_instance.cpp
++++ b/src/runtime/engine/model_instance.cpp
+@@ -12,6 +12,7 @@
+ #include "runtime/engine/context_cache/context_cost.h"
+ #include "runtime/engine/device_profile.h"
+ #include "runtime/engine/diagnostics.h"
++#include "runtime/engine/inkling2_core.h"
+ #include "runtime/engine/prefill_pacing.h"
+ #include "runtime/speculative_limits.h"
+ #include "artifact/reader.h"
+@@ -478,6 +479,11 @@ EngineOptions normalize_engine_options(EngineOptions options) {
+         const bool memory_dflash2 = options.speculative.backend == SpeculativeBackend::DFlash2 &&
+             options.max_concurrency <= kMaximumConcurrency &&
+             options.speculative.draft_tokens >= 1 && options.speculative.draft_tokens <= 15;
++        const bool inkling_mxfp8 = options.kv_cache == KvCacheStorage::Mxfp8 &&
++            is_inkling2_artifact(options.artifact_path);
++        const bool memory_dspark = inkling_mxfp8 &&
++            options.speculative.backend == SpeculativeBackend::DSpark &&
++            options.speculative.draft_tokens <= 7;
+         const bool memory_ngram_supported = options.speculative.ngram_draft_tokens == 0 ||
+             ((memory_mtp || memory_dflash2) && (options.max_concurrency == 1 || options.speculative.ngram_draft_tokens <= 15) &&
+              options.speculative.ngram_draft_tokens <= 63 &&
+@@ -489,7 +495,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
+              (options.kvmem.recall_strategy==kvmem::RecallStrategy::Layerwise ||
+               std::max(options.speculative.draft_tokens, options.speculative.ngram_draft_tokens) +
+                  options.speculative.draft_tokens <= options.kvmem.reserve_tokens));
+-        const bool memory_spec_supported = (ordinary || fixed_mtp || adaptive_mtp || memory_dflash2) && memory_ngram_supported &&
++        const bool memory_spec_supported = (ordinary || fixed_mtp || adaptive_mtp || memory_dflash2 ||
++            memory_dspark) && memory_ngram_supported &&
+             options.speculative.mtp_attention_window == 0;
+ 
+         if (options.purpose != EnginePurpose::Generation || options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency ||
+@@ -521,10 +528,10 @@ EngineOptions normalize_engine_options(EngineOptions options) {
+              options.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
+              options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value &&
+              options.kv_cache != KvCacheStorage::RotatedInt4KeyInt4ValueE8 &&
+-             options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value)) {
++             options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value && !inkling_mxfp8)) {
+             throw std::invalid_argument("KVMem requires explicit B+R page-aligned "
+                 "capacity per lane, nonzero global H, aligned prefill <= R, BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8, 1..8 text or Vision lanes (overlay on one GPU), ordinary/fixed/adaptive MTP1..15 or single-GPU/layer-pipeline/heads-TP DFlash2 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
+-                "and disabled prefix cache");
++                "and disabled prefix cache; Inkling 2 supports MXFP8 with ordinary decoding or dSpark 1..7");
+         }
+     }
+     switch (options.purpose) {
+diff --git a/tests/models/inkling2/kvmem_history_test.cpp b/tests/models/inkling2/kvmem_history_test.cpp
+index bf18b87a77f55cbded08de9c7829ce2e596ae06b..188889a10360848125dbfaffb94c30d666fed15d 100644
+--- a/tests/models/inkling2/kvmem_history_test.cpp
++++ b/tests/models/inkling2/kvmem_history_test.cpp
+@@ -131,10 +131,30 @@ void logical_capacity(const std::filesystem::path& directory) {
+           "logical capacity not reached");
+     check(storage.disk_bytes() != 0, "shared storage did not spill");
+     check(storage.charged_bytes() <= storage.capacity_bytes(), "Host quota exceeded");
++
++    // An anchor and seven proposals at the end of each slot. Commit different prefix lengths
++    // and append again to exercise the same history boundary as staggered dSpark acceptance.
++    constexpr std::uint32_t anchor = context - 8;
++    Device* devices[] = {&gpu0, &gpu1, &gpu2};
++    KvmemHistory* lanes[] = {&first, &second, &third};
++    for (int i = 0; i < 3; ++i) {
++        check(lanes[i]->can_rewind(anchor), "last speculative page was evicted");
++        lanes[i]->rewind(anchor);
++        devices[i]->prepare(*lanes[i], anchor, context);
++    }
++    for (std::uint32_t i = 0; i < 3; ++i) {
++        lanes[i]->commit(anchor + 2 + i);
++    }
++    for (std::uint32_t i = 0; i < 3; ++i) {
++        check(lanes[i]->frontier() == anchor + 2 + i, "a slot committed another slot's drafts");
++        devices[i]->prepare(*lanes[i], lanes[i]->frontier(), context);
++        lanes[i]->commit(context);
++    }
+     first.reset();
+     check(first.frontier() == 0 && second.frontier() == context && third.frontier() == context,
+           "one slot's reset disturbed another slot");
+     std::cout << "three independent 524288-token logical frontiers with shared disk quota passed\n";
++    std::cout << "three staggered speculative prefix commits near 524288 tokens passed\n";
+ }
+ 
+ } // namespace
+diff --git a/tests/models/inkling2/test_native_artifact.cpp b/tests/models/inkling2/test_native_artifact.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2345a6bb2b941e51dd91c7e4983cb32bedef4315
+--- /dev/null
++++ b/tests/models/inkling2/test_native_artifact.cpp
+@@ -0,0 +1,75 @@
++#include "artifact/reader.h"
++#include "models/inkling2/native_weights.h"
++#include "models/qwen3_5/frontend/tokenizer.h"
++
++#include <cstdlib>
++#include <filesystem>
++#include <iostream>
++#include <stdexcept>
++
++using namespace ninfer;
++using namespace ninfer::models::inkling2;
++
++int main() {
++    const char* file = std::getenv("NINFER_TEST_INKLING2_NATIVE");
++    if (!file || !*file) { return 77; }
++    try {
++        artifact::Reader reader(std::filesystem::path(
++            std::u8string(reinterpret_cast<const char8_t*>(file))));
++        const auto config = parse_text_config(reader.directory().component("text").config);
++        const auto draft = parse_dspark_config(reader.directory().component("dspark").config, config);
++        artifact::Binder binder(reader);
++        const auto resource = [&](const char* role, const char* component = "text") {
++            const auto bytes = binder.host_object(binder.resource(component, role));
++            return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
++        };
++        models::qwen3_5::frontend::Tokenizer tokenizer({
++            resource("tokenizer.json"), resource("tokenizer_config.json"),
++            resource("generation_config.json")});
++        const auto processor = artifact::parse_json(resource("processor_config.json", "vision"),
++                                                   "native Inkling 2 processor");
++        const auto image = tokenizer.encode(processor.at("image_token").get<std::string>());
++        if (image.size() != 1 || !tokenizer.is_special_token(image[0]) ||
++            !tokenizer.has_exact_token_domain(config.unpadded_vocab_size)) {
++            throw std::runtime_error("Inkling Mini tokenizer or image token mismatch");
++        }
++        models::qwen3_5::loading::Bindings bindings(binder);
++        NativeBindings native(bindings);
++        const auto text = native.text(config);
++        const auto dspark = native.dspark(config, draft);
++        const auto vision_config = parse_vision_config(
++            reader.directory().component("vision").config, config,
++            static_cast<std::uint32_t>(image[0]));
++        const auto vision = native.vision(vision_config, VisionPlacement::Device);
++
++        const auto check = [](bool ok, const char* message) {
++            if (!ok) { throw std::runtime_error(message); }
++        };
++        check(config.visit_count() == 48 && config.max_position_embeddings >= 524288,
++              "Inkling Mini visit or context geometry mismatch");
++        check(draft.target_visits == std::vector<std::uint32_t>{5, 23, 41, 48} &&
++                  dspark.layers.size() == 3 && draft.block_size == 8,
++              "Inkling Mini dSpark binding mismatch");
++        check(text.layers.size() == 24 && native.experts.size() == 24,
++              "Inkling Mini layer or expert bank count mismatch");
++        check(vision.layers.size() == 23 && vision_config.patch_features() == 1200,
++              "Inkling Mini Vision binding mismatch");
++        for (std::size_t i = 0; i < native.experts.size(); ++i) {
++            const auto& bank = native.experts[i];
++            const auto expected = i < 20 ? QType::NVFP4_MUL : QType::MXFP8;
++            check(reader.geometry(bank.gate_up).format == expected &&
++                      reader.geometry(bank.down).format == expected,
++                  "Inkling Mini expert bank format mismatch");
++        }
++        const auto plan = std::move(binder).finish();
++        check(plan.device_capacity() > 0 && plan.pinned_capacity_bytes == 0,
++              "Native artifact did not plan device placements");
++        std::cout << "24 layers, 48 visits, 40 NVFP4_MUL banks, 8 MXFP8 banks, "
++                  << dspark.layers.size() << " dSpark layers and " << vision.layers.size()
++                  << " Vision blocks bound from the real artifact\n";
++        return 0;
++    } catch (const std::exception& error) {
++        std::cerr << error.what() << '\n';
++        return 1;
++    }
++}
+diff --git a/tests/models/inkling2/tests.cmake b/tests/models/inkling2/tests.cmake
+index 1d2518ec9563b7953f5f2973392ad9598573de66..877b8644795d388c5c0df5c570df3be751c5d7b5 100644
+--- a/tests/models/inkling2/tests.cmake
++++ b/tests/models/inkling2/tests.cmake
+@@ -6,6 +6,11 @@ target_include_directories(ninfer_inkling2_kvmem_history_test PRIVATE "${PROJECT
+ target_link_libraries(ninfer_inkling2_kvmem_history_test PRIVATE ninfer_inkling2_kvmem_history)
+ add_test(NAME ninfer_inkling2_kvmem_history_test COMMAND ninfer_inkling2_kvmem_history_test)
+ 
++ninfer_add_test(ninfer_inkling2_native_artifact_test STANDALONE
++  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_native_artifact.cpp"
++  LIBRARIES ninfer_model_loading ninfer_artifact ninfer_text)
++set_tests_properties(ninfer_inkling2_native_artifact_test PROPERTIES SKIP_RETURN_CODE 77)
++
+ ninfer_add_test(ninfer_inkling2_kernels_test
+   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kernels.cpp"
+   LIBRARIES ninfer_model_runtime)
