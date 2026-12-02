@@ -10,7 +10,7 @@ KV 工作窗口，需要时从主机内存或磁盘召回历史。仓库还维�
 
 | 发布 | 内容 |
 | --- | --- |
-| [NInfer 日用配方](docs/ninfer-daily.md) · 构筑待发布 | Linux x86-64 / WSL2 构筑，面向 NVIDIA Blackwell SM 120a。Qwen 27B NVFP4 配方使用三路各 256K、INT8 KV、自适应 MTP4、GPU Vision 和 KVMem 磁盘冷缓存。[启动配方与源码版本](docs/ninfer-daily.md) |
+| [NInfer 日用构筑](https://github.com/qzshch/ninfer-kvmem/releases/tag/ninfer-daily-20261201) | Linux x86-64 / WSL2 构筑，面向 NVIDIA Blackwell SM 120a。Qwen 27B NVFP4 配方使用三路各 256K、INT8 KV、自适应 MTP4、GPU Vision 和 KVMem 磁盘冷缓存。[启动配方与源码版本](docs/ninfer-daily.md) |
 | [Inkling 2 Mini 第一阶段](https://github.com/qzshch/ninfer-kvmem/releases/tag/inkling2-kvmem-phase1) | 面向 Blackwell 的 Linux 预发布。覆盖三路各 512K、MXFP8 KV、磁盘召回和 dSpark K7。[合成测试与质量限制](https://github.com/qzshch/ninfer-kvmem/blob/inkling2-kvmem-phase1/docs/inkling2-kvmem-phase1.md) |
 | [KVMem 官方发布](https://github.com/kvmem/kvmem/releases) | 上游的 Windows 包及其他官方下载。各包的硬件支持和安装方式见对应发布说明。 |
 

@@ -1,6 +1,7 @@
 # Daily NInfer build
 
-The Linux x86-64 release binary is pending. The daily recipe uses source commit
+[The Linux x86-64 release binary](https://github.com/qzshch/ninfer-kvmem/releases/tag/ninfer-daily-20261201)
+uses source commit
 [`59e55290`](https://github.com/qzshch/ninfer-kvmem/tree/59e55290184290686e9b33d8e8e6528e0bd65bf2).
 The [backend manifest](https://github.com/qzshch/ninfer-kvmem/blob/59e55290184290686e9b33d8e8e6528e0bd65bf2/backends/versions.json)
 pins NInfer and the KVMem integration patch. The release executable was rebuilt from that
@@ -63,6 +64,17 @@ A bounded synthetic activation smoke on the original daily build passed a tool s
 and observed actual native P+D execution with joint CUDA Graph captures under
 the three-lane configuration. That check covers the serving path. It leaves
 Vision quality and broad numerical and throughput qualification open.
+
+The rebuilt release executable passed a synthetic GPU smoke check on RTX 5090 D
+under WSL2. The server returned the expected text, emitted one strict-schema
+tool call with an integer argument, and correctly identified the color of a
+generated test image with resident GPU Vision enabled. Three simultaneous
+submissions of 9,634 to 10,918 input tokens returned their expected answers.
+The engine queued the requests on one execution lane. A repeated request
+returned the expected answer and reported 9 cached tokens. Nsight Systems
+2026.5.1 captured CUDA kernels and copies. This run covers basic serving
+behavior. Multi-lane execution, near-256K quality and disk-tier performance
+require separate qualification.
 
 ## Known limitation
 
