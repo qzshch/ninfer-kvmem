@@ -36,6 +36,17 @@ struct SuffixDraftRow {
     return min_len;
 }
 
+[[nodiscard]] inline std::uint32_t suffix_max_probes() noexcept {
+    const char* env = std::getenv("NINFER_SUFFIX_MAX_PROBES");
+    if (!env || !env[0]) return 32U;
+    char* end    = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    if (!end || *end != '\0') return 32U;
+    if (v < 1) return 1U;
+    if (v > 256) return 256U;
+    return static_cast<std::uint32_t>(v);
+}
+
 // Incremental O(1)-amortized n-gram suffix matcher over a sequence's token ledger.
 // Allocates zero memory until first sync(); bounded to 65536 buckets (256 KiB) + 4 B/token.
 class SuffixMatcher {
@@ -43,7 +54,7 @@ public:
     static constexpr std::uint32_t kNgram       = 4;
     static constexpr std::uint32_t kBuckets     = 65536; // power of 2
     static constexpr std::uint32_t kBucketMask  = kBuckets - 1;
-    static constexpr std::uint32_t kMaxProbes   = 16;
+    static constexpr std::uint32_t kMaxProbes   = 32; // default when max_probes == 0
     static constexpr std::uint32_t kMaxCompare  = 32;
     static constexpr std::uint32_t kInvalidPos  = std::numeric_limits<std::uint32_t>::max();
 
@@ -75,7 +86,8 @@ public:
     // continuation, then longest backward match, then most recent position.
     template <class TokenSeq>
     [[nodiscard]] SuffixDraftRow lookup(const TokenSeq& tokens, std::uint32_t max_draft,
-                                        std::uint32_t min_match = kNgram) const {
+                                        std::uint32_t min_match  = kNgram,
+                                        std::uint32_t max_probes = 0) const {
         SuffixDraftRow best{};
         const std::size_t n = tokens.size();
         if (!max_draft || n < kNgram + 1 || head_.empty()) return best;
@@ -93,7 +105,8 @@ public:
         std::uint32_t best_avail = 0;
 
         std::uint32_t cand = head_[h];
-        for (std::uint32_t probe = 0; probe < kMaxProbes && cand != kInvalidPos; ++probe) {
+        const std::uint32_t probe_limit = max_probes ? max_probes : suffix_max_probes();
+        for (std::uint32_t probe = 0; probe < probe_limit && cand != kInvalidPos; ++probe) {
             const std::uint32_t next = cand < prev_.size() ? prev_[cand] : kInvalidPos;
             if (cand + 1 < n && cand >= kNgram - 1) {
                 if (tokens[cand] == t3 && tokens[cand - 1] == t2 &&

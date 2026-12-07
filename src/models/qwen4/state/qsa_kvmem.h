@@ -8,11 +8,15 @@
 #include "ninfer/ops/qsa_kvmem.h"
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <mutex>
 #include <optional>
 #include <span>
-#include <unordered_map>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -22,6 +26,7 @@ struct QsaWriteWindow {
     std::int32_t table_row  = -1;
     std::uint32_t pos_begin = 0;
     std::uint32_t pos_end   = 0;
+    bool prefill            = false;
 };
 
 struct QsaKvMemStats {
@@ -34,8 +39,12 @@ struct QsaKvMemStats {
     std::uint64_t dirty_writebacks    = 0;
     std::uint64_t async_writebacks    = 0;
     std::uint64_t write_page_loads    = 0;
-    std::uint64_t h2d_bytes           = 0;
-    std::uint64_t d2h_bytes           = 0;
+    std::uint64_t h2d_bytes               = 0;
+    std::uint64_t d2h_bytes               = 0;
+    std::uint64_t prefill_bypass_reclaims = 0;
+    std::uint64_t twoq_promotions         = 0;
+    std::uint64_t h2d_copy_ns             = 0;
+    std::uint64_t materialize_cpu_ns      = 0;
 };
 
 struct QsaKvMemConfig {
@@ -109,8 +118,11 @@ private:
         std::uint64_t pin_epoch        = 0;
         std::uint64_t write_pin_epoch  = 0;
         std::uint64_t d2h_inflight_gen = 0;
+        std::uint64_t slot_gen         = 0;
         bool dirty                     = false;
         bool ref_bit                   = false;
+        bool prefill_cold              = false;
+        bool in_cold_queue             = false;
         std::vector<std::pair<std::int32_t, std::uint32_t>> refs;
     };
 
@@ -120,10 +132,11 @@ private:
         std::int64_t host_offset;
     };
 
+    static constexpr std::uint32_t kInvalidSlot   = UINT32_MAX;
     static constexpr std::size_t kH2DRingSlots    = 4;
     static constexpr std::size_t kH2DSlotBytes    = 8ULL << 20;  // 8 MiB x 4 = 32 MiB ring
-    static constexpr std::size_t kD2HRingSlots    = 2;
-    static constexpr std::size_t kD2HSlotBytes    = 16ULL << 20; // 16 MiB x 2 = 32 MiB ring
+    static constexpr std::size_t kD2HRingSlots    = 3;
+    static constexpr std::size_t kD2HSlotBytes    = 16ULL << 20; // 16 MiB x 3 = 48 MiB ring
     static constexpr std::size_t kSyncD2HBytes    = 16ULL << 20;
     static constexpr std::uint32_t kMappedInlineN = 4096u;
 
@@ -135,9 +148,33 @@ private:
         bool active       = false;
     };
 
-    [[nodiscard]] static std::uint64_t make_key(std::uint32_t layer,
-                                                std::int64_t host_offset) noexcept {
-        return (static_cast<std::uint64_t>(layer) << 56) | static_cast<std::uint64_t>(host_offset);
+    [[nodiscard]] std::size_t flat_key(std::uint32_t layer,
+                                       std::int64_t host_offset) const noexcept {
+        return static_cast<std::size_t>(layer) * max_host_pages_ +
+               (static_cast<std::size_t>(host_offset) / record_bytes_);
+    }
+
+    [[nodiscard]] std::uint32_t find_resident(std::uint32_t layer,
+                                              std::int64_t host_offset) const noexcept {
+        if (host_offset < 0 || layer >= num_layers_) return kInvalidSlot;
+        const std::size_t page = static_cast<std::size_t>(host_offset) / record_bytes_;
+        if (page >= max_host_pages_) return kInvalidSlot;
+        return page_to_slot_[static_cast<std::size_t>(layer) * max_host_pages_ + page];
+    }
+
+    void set_resident(std::uint32_t layer, std::int64_t host_offset,
+                      std::uint32_t slot_idx) noexcept {
+        auto& entry = page_to_slot_[flat_key(layer, host_offset)];
+        if (entry == kInvalidSlot) ++resident_count_;
+        entry = slot_idx;
+    }
+
+    void clear_resident(std::uint32_t layer, std::int64_t host_offset) noexcept {
+        auto& entry = page_to_slot_[flat_key(layer, host_offset)];
+        if (entry != kInvalidSlot) {
+            entry = kInvalidSlot;
+            if (resident_count_ > 0) --resident_count_;
+        }
     }
 
     [[nodiscard]] std::int64_t slot_byte_offset(std::uint32_t slot_idx) const noexcept {
@@ -176,6 +213,9 @@ private:
                                std::vector<std::vector<ops::QsaKvMemTablePatch>>& evict_patches);
     void flush_d2h_batch(std::span<const PendingCopy> items, CudaExecutionView cuda);
     void flush_h2d_batch(std::span<const PendingCopy> items, CudaExecutionView cuda);
+    void run_parallel_copy(bool is_h2d, const PendingCopy* items, std::size_t count,
+                           std::byte* staging_base, std::int64_t* host_offs);
+    void copy_worker_loop(std::uint32_t worker_idx);
     void apply_patches(std::uint32_t layer, std::span<const ops::QsaKvMemTablePatch> patches,
                        CudaExecutionView cuda);
     void prepare_write_layers(std::uint32_t layer_begin, std::uint32_t layer_end,
@@ -238,7 +278,31 @@ private:
     std::vector<std::int32_t> active_rows_;
 
     std::vector<HotSlot> slots_;
-    std::unordered_map<std::uint64_t, std::uint32_t> resident_map_;
+    std::size_t max_host_pages_ = 0;
+    std::size_t resident_count_ = 0;
+    std::vector<std::uint32_t> page_to_slot_;
+    std::vector<std::uint32_t> free_slots_;
+    std::deque<std::pair<std::uint32_t, std::uint64_t>> cold_free_queue_;
+
+    bool prefill_bypass_enabled_ = true;
+    bool twoq_enabled_           = true;
+    std::uint32_t copy_threads_  = 4;
+
+    struct CopyJob {
+        bool is_h2d              = true;
+        const PendingCopy* items = nullptr;
+        std::size_t count        = 0;
+        std::byte* staging_base  = nullptr;
+        std::int64_t* host_offs  = nullptr;
+    };
+    CopyJob copy_job_{};
+    std::mutex copy_mutex_;
+    std::condition_variable copy_cv_;
+    std::condition_variable copy_done_cv_;
+    std::vector<std::thread> copy_workers_;
+    std::uint64_t copy_job_gen_ = 0;
+    bool copy_stop_             = false;
+    std::atomic<std::uint32_t> copy_workers_done_{0};
 
     std::vector<PendingCopy> scratch_dirty_d2h_;
     std::vector<PendingCopy> scratch_fetch_h2d_;

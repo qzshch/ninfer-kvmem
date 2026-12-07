@@ -1,8 +1,11 @@
 #include "models/common/context/transfer.h"
 
 #include "distributed/communication.h"
+#include "ninfer/observability/kvmem_telemetry.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -20,6 +23,13 @@ std::size_t mapping_bytes(const ContextStorage& storage, std::size_t requested) 
     if (elements > SIZE_MAX / sizeof(std::int64_t))
         throw std::overflow_error("context mapping staging size overflow");
     return elements * sizeof(std::int64_t);
+}
+
+bool context_async_worker_from_env() noexcept {
+    const char* v = std::getenv("NINFER_CONTEXT_ASYNC_WORKER");
+    if (!v || !*v) return true;
+    const std::string_view sv(v);
+    return sv != "0" && sv != "false" && sv != "off";
 }
 } // namespace
 
@@ -84,10 +94,127 @@ ContextMigration::ContextMigration(DeviceContext& device, ContextStorage& storag
     segments_.reserve(capacity);
     observations_.reserve(capacity);
     for (std::size_t i = 0; i < capacity; ++i) timers_.emplace_back(device, execution.stream());
+    async_worker_enabled_ = context_async_worker_from_env() && (execution_.stream() != device_->stream());
+    if (async_worker_enabled_) {
+        ninfer::optimization_attribution_telemetry().context_async_worker_enabled.store(
+            1, std::memory_order_relaxed);
+        worker_thread_ = std::thread([this] { worker_loop(); });
+    }
 }
 
 ContextMigration::~ContextMigration() {
     if (!ready()) std::terminate();
+    if (worker_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(worker_mutex_);
+            worker_stop_ = true;
+        }
+        worker_cv_.notify_one();
+        worker_thread_.join();
+    }
+}
+
+void ContextMigration::worker_loop() {
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(worker_mutex_);
+            worker_cv_.wait(lock, [this] { return worker_stop_ || worker_has_job_; });
+            if (worker_stop_ && !worker_has_job_) return;
+        }
+        const auto started = std::chrono::steady_clock::now();
+        try {
+            CudaDeviceScope scope(device_->device());
+            enqueue(worker_actions_, execution_, /*skip_kvmem_hooks=*/true,
+                    /*source_already_fenced=*/true);
+        } catch (...) {
+            worker_error_ = std::current_exception();
+            fenced_       = true;
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - started)
+                                 .count();
+        if (elapsed > 0) {
+            ninfer::optimization_attribution_telemetry().context_worker_ns.fetch_add(
+                static_cast<std::uint64_t>(elapsed), std::memory_order_relaxed);
+        }
+        {
+            std::lock_guard<std::mutex> lock(worker_mutex_);
+            worker_has_job_ = false;
+            worker_done_.store(true, std::memory_order_release);
+        }
+        worker_done_cv_.notify_all();
+    }
+}
+
+void ContextMigration::wait_worker() {
+    if (worker_done_.load(std::memory_order_acquire)) return;
+    std::unique_lock<std::mutex> lock(worker_mutex_);
+    worker_done_cv_.wait(lock, [this] { return worker_done_.load(std::memory_order_acquire); });
+}
+
+bool ContextMigration::should_offload_to_worker(const ContextActions& actions) const noexcept {
+    if (!async_worker_enabled_ || !worker_thread_.joinable()) return false;
+    if (execution_.stream() == device_->stream()) return false;
+    NvmeColdTier* nvme = storage_->nvme();
+    bool has_blocking  = false;
+    for (const auto& action : actions.operations) {
+        if (std::holds_alternative<PeerCopy>(action)) return false;
+        if (const auto* copy = std::get_if<RecordCopy>(&action)) {
+            if (copy->source == copy->destination || copy->source.bytes == 0) continue;
+            if (storage_->is_kvmem_copy(*copy)) {
+                // Keep rare host-to-host kvmem compaction synchronous to preserve strict ordering.
+                if (copy->source.memory == ContextMemory::Device &&
+                    copy->destination.memory == ContextMemory::Device) {
+                    return false;
+                }
+                if (!nvme) has_blocking = true;
+                continue;
+            }
+            if (nvme && (copy->source.memory == ContextMemory::Host ||
+                         copy->destination.memory == ContextMemory::Host)) {
+                has_blocking = true;
+                continue;
+            }
+            const auto dst = storage_->range(copy->destination);
+            const auto src = storage_->range(copy->source);
+            if ((src.device == Device::cpu() && !src.host_pinned && dst.device != Device::cpu()) ||
+                (dst.device == Device::cpu() && !dst.host_pinned && src.device != Device::cpu())) {
+                has_blocking = true;
+            }
+        } else if (const auto* clr = std::get_if<RecordClear>(&action)) {
+            if (clr->destination.bytes && nvme && clr->destination.memory == ContextMemory::Host) {
+                has_blocking = true;
+            }
+        }
+    }
+    if (!has_blocking && !storage_->uses_cuda(actions) && !nvme && !actions.operations.empty()) {
+        has_blocking = true;
+    }
+    return has_blocking;
+}
+
+void ContextMigration::run_kvmem_prepass(const ContextActions& actions,
+                                         CudaExecutionView execution) {
+    auto* kv = storage_->kvmem();
+    if (!kv) return;
+    for (const auto& action : actions.operations) {
+        if (const auto* copy = std::get_if<RecordCopy>(&action)) {
+            if (copy->source == copy->destination || copy->source.bytes == 0) continue;
+            if (!storage_->is_kvmem_copy(*copy)) continue;
+            if (copy->source.memory == ContextMemory::Device &&
+                copy->destination.memory == ContextMemory::Host) {
+                kv->flush_host_range(copy->source.offset, copy->source.bytes, execution);
+            } else if (copy->source.memory == ContextMemory::Host &&
+                       copy->destination.memory == ContextMemory::Device) {
+                kv->invalidate_host_range(copy->destination.offset, copy->destination.bytes,
+                                          execution);
+            }
+        } else if (const auto* upd = std::get_if<MappingUpdate>(&action)) {
+            if (upd->pool_id == kv->pool_id()) {
+                kv->on_mapping_update(upd->row, upd->logical_begin, upd->offsets, execution);
+            }
+        }
+    }
 }
 
 void ContextMigration::validate(const ContextActions& actions) const {
@@ -151,7 +278,8 @@ void ContextMigration::prepare(const ContextActions& actions) {
     }
 }
 
-void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView execution) {
+void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView execution,
+                               bool skip_kvmem_hooks, bool source_already_fenced) {
     occupied_ = true;
     nvme_batches_.clear();
     NvmeColdTier* nvme      = storage_->nvme();
@@ -213,7 +341,7 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
     }
     fenced_           = false;
     submitted_stream_ = execution.stream();
-    if (execution.stream() != device_->stream()) {
+    if (!source_already_fenced && execution.stream() != device_->stream()) {
         source_ready_.record(device_->stream());
         source_ready_.wait(execution.stream());
     }
@@ -464,7 +592,8 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
                     auto* kv = storage_->kvmem();
                     if (copy->source.memory == ContextMemory::Device &&
                         copy->destination.memory == ContextMemory::Host) {
-                        kv->flush_host_range(copy->source.offset, copy->source.bytes, execution);
+                        if (!skip_kvmem_hooks)
+                            kv->flush_host_range(copy->source.offset, copy->source.bytes, execution);
                         auto src_span = kv->host_backing().subspan(
                             static_cast<std::size_t>(copy->source.offset), copy->source.bytes);
                         kvmem_nvme_ops.push_back(
@@ -473,8 +602,9 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
                              src_span.bytes});
                     } else if (copy->source.memory == ContextMemory::Host &&
                                copy->destination.memory == ContextMemory::Device) {
-                        kv->invalidate_host_range(copy->destination.offset, copy->destination.bytes,
-                                                  execution);
+                        if (!skip_kvmem_hooks)
+                            kv->invalidate_host_range(copy->destination.offset,
+                                                      copy->destination.bytes, execution);
                         auto dst_span = kv->host_backing().subspan(
                             static_cast<std::size_t>(copy->destination.offset),
                             copy->destination.bytes);
@@ -500,7 +630,28 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
                 }
                 flush_kvmem_nvme(false);
                 if (!nvme_batches_.empty()) wait_all_nvme();
-                (void)storage_->execute(actions.operations[i], staging, execution);
+                if (skip_kvmem_hooks && !nvme &&
+                    (copy->source.memory == ContextMemory::Host ||
+                     copy->destination.memory == ContextMemory::Host)) {
+                    auto* kv = storage_->kvmem();
+                    if (copy->source.memory == ContextMemory::Device &&
+                        copy->destination.memory == ContextMemory::Host) {
+                        const auto src = kv->host_backing().subspan(
+                            static_cast<std::size_t>(copy->source.offset), copy->source.bytes);
+                        copy_bytes(storage_->range(copy->destination), src);
+                    } else if (copy->source.memory == ContextMemory::Host &&
+                               copy->destination.memory == ContextMemory::Device) {
+                        auto dst = kv->host_backing().subspan(
+                            static_cast<std::size_t>(copy->destination.offset),
+                            copy->destination.bytes);
+                        copy_bytes(dst, storage_->range(copy->source));
+                    } else {
+                        copy_bytes(storage_->range(copy->destination),
+                                   storage_->range(copy->source));
+                    }
+                } else {
+                    (void)storage_->execute(actions.operations[i], staging, execution);
+                }
                 if (segment < segments_.size())
                     ++segments_[segment].observed.work.copy_operations;
                 if (segment < segments_.size() && segments_[segment].end == i + 1) {
@@ -555,8 +706,17 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
             segments_[segment].observed.work.copy_operations += enqueue_peer(*peer, execution);
         } else {
             flush_all();
-            const auto consumed = storage_->execute(actions.operations[i], staging, execution);
-            if (consumed) staging = staging.subspan(consumed);
+            bool already_ran_kvmem_map = false;
+            if (skip_kvmem_hooks && storage_->kvmem()) {
+                if (const auto* upd = std::get_if<MappingUpdate>(&actions.operations[i]);
+                    upd && upd->pool_id == storage_->kvmem()->pool_id()) {
+                    already_ran_kvmem_map = true;
+                }
+            }
+            if (!already_ran_kvmem_map) {
+                const auto consumed = storage_->execute(actions.operations[i], staging, execution);
+                if (consumed) staging = staging.subspan(consumed);
+            }
         }
         if (segment < segments_.size() && segments_[segment].end == i + 1) {
             flush_all();
@@ -632,12 +792,48 @@ std::uint32_t ContextMigration::enqueue_peer(const PeerCopy& action, CudaExecuti
 }
 
 void ContextMigration::submit(const ContextActions& actions) {
+    const auto started = std::chrono::steady_clock::now();
     prepare(actions);
-    enqueue(actions, execution_);
+    auto& tel = ninfer::optimization_attribution_telemetry();
+    if (should_offload_to_worker(actions)) {
+        occupied_     = true;
+        fenced_       = false;
+        worker_error_ = nullptr;
+        nvme_batches_.clear();
+        if (storage_->uses_cuda(actions)) {
+            submitted_stream_ = execution_.stream();
+            source_ready_.record(device_->stream());
+            source_ready_.wait(execution_.stream());
+        } else {
+            submitted_stream_ = nullptr;
+        }
+        run_kvmem_prepass(actions, execution_);
+        worker_actions_ = actions;
+        {
+            std::lock_guard<std::mutex> lock(worker_mutex_);
+            worker_done_.store(false, std::memory_order_release);
+            worker_has_job_ = true;
+        }
+        worker_cv_.notify_one();
+        tel.context_async_submits.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        worker_error_ = nullptr;
+        enqueue(actions, execution_, /*skip_kvmem_hooks=*/false, /*source_already_fenced=*/false);
+        tel.context_sync_submits.fetch_add(1, std::memory_order_relaxed);
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+    if (elapsed > 0) {
+        tel.context_submit_ns.fetch_add(static_cast<std::uint64_t>(elapsed),
+                                        std::memory_order_relaxed);
+    }
 }
 
 bool ContextMigration::ready() const {
     if (!occupied_) return true;
+    if (!worker_done_.load(std::memory_order_acquire)) return false;
+    if (worker_error_) return true;
     if (!fenced_) return false;
     if (submitted_stream_ && !completed_.ready()) return false;
     for (const auto& h : nvme_batches_) {
@@ -647,9 +843,11 @@ bool ContextMigration::ready() const {
 }
 
 std::span<const runtime::ContextTransferObservation> ContextMigration::observations() {
-    if (!occupied_ || !fenced_ || !ready())
+    if (!occupied_ || !ready())
         throw std::logic_error("context observations require completed execution");
     observations_.clear();
+    if (worker_error_) return observations_;
+    if (!fenced_) throw std::logic_error("context observations require completed execution");
     for (std::size_t i = 0; i < segments_.size(); ++i) {
         auto observed = segments_[i].observed;
         if (segments_[i].nvme_handle) {
@@ -678,9 +876,11 @@ std::span<const runtime::ContextTransferObservation> ContextMigration::observati
 }
 
 void ContextMigration::finish() {
-    if (!occupied_ || !fenced_ || !ready())
+    if (!occupied_ || !ready())
         throw std::logic_error("cannot reuse an unfinished context action slot");
-    std::exception_ptr error;
+    wait_worker();
+    std::exception_ptr error = worker_error_;
+    worker_error_            = nullptr;
     for (auto& h : nvme_batches_) {
         try {
             if (h) h->wait();
@@ -698,7 +898,9 @@ void ContextMigration::finish() {
 
 void ContextMigration::drain() {
     if (!occupied_) return;
-    std::exception_ptr error;
+    wait_worker();
+    std::exception_ptr error = worker_error_;
+    worker_error_            = nullptr;
     try {
         if (fenced_ && submitted_stream_)
             completed_.synchronize();
@@ -708,7 +910,9 @@ void ContextMigration::drain() {
                 throw std::runtime_error(std::string("context action drain failed: ") +
                                          cudaGetErrorString(status));
         }
-    } catch (...) { error = std::current_exception(); }
+    } catch (...) {
+        if (!error) error = std::current_exception();
+    }
     for (auto& h : nvme_batches_) {
         try {
             if (h) h->wait();

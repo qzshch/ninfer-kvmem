@@ -286,6 +286,8 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
             if (!options.mtp() && speculative::suffix_draft_enabled()) {
                 auto& attr = ninfer::optimization_attribution_telemetry();
                 attr.suffix_enabled.store(1, std::memory_order_relaxed);
+                attr.suffix_max_probes.store(speculative::suffix_max_probes(),
+                                             std::memory_order_relaxed);
                 const auto t0 = std::chrono::steady_clock::now();
                 suffix_drafts.resize(members.size());
                 tx.suffix_matched_rows.assign(members.size(), 0);

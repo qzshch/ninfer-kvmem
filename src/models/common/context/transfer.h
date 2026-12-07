@@ -4,7 +4,12 @@
 #include "core/transfer.h"
 #include "models/common/context/storage.h"
 
+#include <atomic>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace ninfer::distributed {
@@ -68,7 +73,12 @@ private:
     };
 
     void prepare(const ContextActions& actions);
-    void enqueue(const ContextActions& actions, CudaExecutionView execution);
+    [[nodiscard]] bool should_offload_to_worker(const ContextActions& actions) const noexcept;
+    void run_kvmem_prepass(const ContextActions& actions, CudaExecutionView execution);
+    void enqueue(const ContextActions& actions, CudaExecutionView execution,
+                 bool skip_kvmem_hooks = false, bool source_already_fenced = false);
+    void worker_loop();
+    void wait_worker();
     [[nodiscard]] std::uint32_t enqueue_peer(const PeerCopy&, CudaExecutionView);
 
     DeviceContext* device_;
@@ -91,6 +101,18 @@ private:
     cudaStream_t submitted_stream_ = nullptr;
     bool occupied_                 = false;
     bool fenced_                   = false;
+
+    // Persistent background worker for non-blocking NVMe/bounced ContextMigration on transfer stream.
+    bool async_worker_enabled_     = false;
+    std::mutex worker_mutex_;
+    std::condition_variable worker_cv_;
+    std::condition_variable worker_done_cv_;
+    std::thread worker_thread_;
+    ContextActions worker_actions_;
+    bool worker_has_job_           = false;
+    bool worker_stop_              = false;
+    std::atomic<bool> worker_done_{true};
+    std::exception_ptr worker_error_;
 };
 
 } // namespace ninfer::models::context

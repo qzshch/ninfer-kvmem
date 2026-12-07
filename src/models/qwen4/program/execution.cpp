@@ -329,13 +329,17 @@ void RankProgramImpl::prepare_main() {
         for (const auto& r : f.rows)
             active_rows.push_back(static_cast<std::int32_t>(r.main_table.index));
         resources.kvmem->set_active_rows(active_rows);
+        const auto* fwd_for_writes = std::get_if<ForwardWork>(&f.request.work.operation);
+        const bool is_prefill_work =
+            fwd_for_writes && fwd_for_writes->kind == ForwardKind::Prefill;
         if (f.packed) {
             f.kvmem_writes.reserve(f.packed->segments.size());
             for (auto m : f.packed->segments) {
                 const auto& r = f.rows[m];
                 f.kvmem_writes.push_back({static_cast<std::int32_t>(r.main_table.index),
                                           r.main_frontier,
-                                          r.main_frontier + static_cast<std::uint32_t>(r.ids.size())});
+                                          r.main_frontier + static_cast<std::uint32_t>(r.ids.size()),
+                                          /*prefill=*/true});
             }
         } else if (f.verify) {
             f.kvmem_writes.reserve(f.rows.size());
@@ -343,14 +347,16 @@ void RankProgramImpl::prepare_main() {
                 const auto& r = f.rows[b];
                 f.kvmem_writes.push_back({static_cast<std::int32_t>(r.main_table.index),
                                           r.main_frontier,
-                                          r.main_frontier + f.verify->extents[b] + 1U});
+                                          r.main_frontier + f.verify->extents[b] + 1U,
+                                          /*prefill=*/false});
             }
         } else {
             f.kvmem_writes.reserve(f.rows.size());
             for (const auto& r : f.rows) {
                 f.kvmem_writes.push_back({static_cast<std::int32_t>(r.main_table.index),
                                           r.main_frontier,
-                                          r.main_frontier + static_cast<std::uint32_t>(r.ids.size())});
+                                          r.main_frontier + static_cast<std::uint32_t>(r.ids.size()),
+                                          is_prefill_work});
             }
         }
     }

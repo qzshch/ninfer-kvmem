@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -28,6 +29,15 @@ std::size_t env_u64(const char* name, std::size_t fallback) {
     char* end = nullptr;
     const unsigned long long parsed = std::strtoull(v, &end, 10);
     return (end && *end == '\0' && parsed > 0) ? static_cast<std::size_t>(parsed) : fallback;
+}
+
+bool env_bool(const char* name, bool fallback) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return fallback;
+    const std::string_view sv(v);
+    if (sv == "0" || sv == "false" || sv == "off") return false;
+    if (sv == "1" || sv == "true" || sv == "on") return true;
+    return fallback;
 }
 
 inline void cpu_relax() noexcept {
@@ -166,18 +176,38 @@ QsaKvMem::QsaKvMem(DeviceContext& device, const QsaCacheLayout& layout, std::siz
     patch_dev_  = DeviceBuffer(device.device(), max_patches * sizeof(ops::QsaKvMemTablePatch));
     patch_host_ = PinnedHostBuffer(max_patches * sizeof(ops::QsaKvMemTablePatch));
 
-    resident_map_.reserve(num_slots_ * 2);
+    prefill_bypass_enabled_ = env_bool("NINFER_QSA_KVMEM_PREFILL_BYPASS", true);
+    twoq_enabled_           = env_bool("NINFER_QSA_KVMEM_2Q", true);
+    copy_threads_ = static_cast<std::uint32_t>(
+        std::clamp<std::size_t>(env_u64("NINFER_QSA_KVMEM_COPY_THREADS", 4), 1, 8));
+
+    max_host_pages_ = host_backing_.size() / record_bytes_;
+    page_to_slot_.assign(static_cast<std::size_t>(num_layers_) * max_host_pages_, kInvalidSlot);
+    free_slots_.reserve(num_slots_);
+    for (std::uint32_t i = num_slots_; i > 0; --i) free_slots_.push_back(i - 1);
+
     for (auto& s : slots_) s.refs.reserve(4);
     scratch_dirty_d2h_.reserve(1024);
     scratch_fetch_h2d_.reserve(1024);
     scratch_async_d2h_.reserve(1024);
     for (auto& vp : scratch_patches_) vp.reserve(256);
     active_rows_.reserve(static_cast<std::size_t>(max_rows_));
+
+    if (copy_threads_ > 1) {
+        copy_workers_.reserve(copy_threads_ - 1);
+        for (std::uint32_t w = 1; w < copy_threads_; ++w) {
+            copy_workers_.emplace_back([this, w] { copy_worker_loop(w); });
+        }
+    }
+
     auto& live = ninfer::qsa_kvmem_live_telemetry();
     live.enabled.store(1, std::memory_order_relaxed);
     live.hot_cap_bytes.store(hot_vram_.size(), std::memory_order_relaxed);
     live.slots_total.store(num_slots_, std::memory_order_relaxed);
     live.host_cap_bytes.store(host_backing_.size(), std::memory_order_relaxed);
+    live.prefill_bypass_enabled.store(prefill_bypass_enabled_ ? 1 : 0, std::memory_order_relaxed);
+    live.twoq_enabled.store(twoq_enabled_ ? 1 : 0, std::memory_order_relaxed);
+    live.copy_threads.store(copy_threads_, std::memory_order_relaxed);
 }
 
 QsaKvMem::~QsaKvMem() {
@@ -190,6 +220,17 @@ QsaKvMem::~QsaKvMem() {
             }
         }
     } catch (...) {
+    }
+    if (!copy_workers_.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(copy_mutex_);
+            copy_stop_ = true;
+        }
+        copy_cv_.notify_all();
+        for (auto& t : copy_workers_) {
+            if (t.joinable()) t.join();
+        }
+        copy_workers_.clear();
     }
     if (d2h_stream_) {
         try {
@@ -295,17 +336,113 @@ void QsaKvMem::attach_ref(HotSlot& slot, std::int32_t row, std::uint32_t logical
     slot.refs.emplace_back(row, logical_page);
 }
 
+void QsaKvMem::copy_worker_loop(std::uint32_t worker_idx) {
+    std::uint64_t seen_gen = 0;
+    for (;;) {
+        std::unique_lock<std::mutex> lock(copy_mutex_);
+        copy_cv_.wait(lock, [&] { return copy_stop_ || copy_job_gen_ != seen_gen; });
+        if (copy_stop_) return;
+        seen_gen         = copy_job_gen_;
+        const CopyJob job = copy_job_;
+        lock.unlock();
+
+        const std::size_t total_threads = copy_workers_.size() + 1;
+        const std::size_t chunk         = (job.count + total_threads - 1) / total_threads;
+        const std::size_t begin         = std::min(job.count, static_cast<std::size_t>(worker_idx) * chunk);
+        const std::size_t end           = std::min(job.count, begin + chunk);
+        if (job.is_h2d) {
+            for (std::size_t i = begin; i < end; ++i) {
+                const auto& it = job.items[i];
+                std::memcpy(job.staging_base + i * layer_stride_,
+                            host_layer_ptr(it.host_offset, it.layer), layer_stride_);
+                if (job.host_offs) job.host_offs[i] = slot_byte_offset(it.slot_idx);
+            }
+        } else {
+            for (std::size_t i = begin; i < end; ++i) {
+                const auto& it = job.items[i];
+                std::memcpy(host_layer_ptr(it.host_offset, it.layer),
+                            job.staging_base + i * layer_stride_, layer_stride_);
+            }
+        }
+        const std::uint32_t done = copy_workers_done_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (done == copy_workers_.size()) {
+            std::lock_guard<std::mutex> dlock(copy_mutex_);
+            copy_done_cv_.notify_one();
+        }
+    }
+}
+
+void QsaKvMem::run_parallel_copy(bool is_h2d, const PendingCopy* items, std::size_t count,
+                                 std::byte* staging_base, std::int64_t* host_offs) {
+    if (count == 0) return;
+    if (copy_workers_.empty() || count < 64u) {
+        if (is_h2d) {
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto& it = items[i];
+                std::memcpy(staging_base + i * layer_stride_,
+                            host_layer_ptr(it.host_offset, it.layer), layer_stride_);
+                if (host_offs) host_offs[i] = slot_byte_offset(it.slot_idx);
+            }
+        } else {
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto& it = items[i];
+                std::memcpy(host_layer_ptr(it.host_offset, it.layer),
+                            staging_base + i * layer_stride_, layer_stride_);
+            }
+        }
+        return;
+    }
+    const std::size_t total_threads = copy_workers_.size() + 1;
+    const std::size_t chunk         = (count + total_threads - 1) / total_threads;
+    const std::size_t self_end      = std::min(count, chunk);
+    {
+        std::lock_guard<std::mutex> lock(copy_mutex_);
+        copy_job_ = {is_h2d, items, count, staging_base, host_offs};
+        copy_workers_done_.store(0, std::memory_order_relaxed);
+        ++copy_job_gen_;
+    }
+    copy_cv_.notify_all();
+
+    if (is_h2d) {
+        for (std::size_t i = 0; i < self_end; ++i) {
+            const auto& it = items[i];
+            std::memcpy(staging_base + i * layer_stride_,
+                        host_layer_ptr(it.host_offset, it.layer), layer_stride_);
+            if (host_offs) host_offs[i] = slot_byte_offset(it.slot_idx);
+        }
+    } else {
+        for (std::size_t i = 0; i < self_end; ++i) {
+            const auto& it = items[i];
+            std::memcpy(host_layer_ptr(it.host_offset, it.layer),
+                        staging_base + i * layer_stride_, layer_stride_);
+        }
+    }
+
+    const std::uint32_t expected = static_cast<std::uint32_t>(copy_workers_.size());
+    for (int spin = 0; spin < 256; ++spin) {
+        if (copy_workers_done_.load(std::memory_order_acquire) == expected) return;
+        cpu_relax();
+    }
+    std::unique_lock<std::mutex> lock(copy_mutex_);
+    copy_done_cv_.wait(lock, [&] {
+        return copy_workers_done_.load(std::memory_order_acquire) == expected;
+    });
+}
+
 void QsaKvMem::complete_async_d2h_slot(AsyncD2HSlot& slot) {
-    const auto* base = static_cast<const std::byte*>(slot.buffer.data());
+    auto* base = static_cast<std::byte*>(slot.buffer.data());
+    run_parallel_copy(/*is_h2d=*/false, slot.items.data(), slot.items.size(), base, nullptr);
     for (std::size_t i = 0; i < slot.items.size(); ++i) {
         const auto& it = slot.items[i];
-        std::memcpy(host_layer_ptr(it.host_offset, it.layer), base + i * layer_stride_,
-                    layer_stride_);
-        auto& hs = slots_[it.slot_idx];
+        auto& hs       = slots_[it.slot_idx];
         if (hs.host_offset == it.host_offset && hs.layer == it.layer &&
             hs.d2h_inflight_gen == slot.gen) {
             hs.dirty            = false;
             hs.d2h_inflight_gen = 0;
+            if (prefill_bypass_enabled_ && hs.prefill_cold && !hs.ref_bit && !hs.in_cold_queue) {
+                hs.in_cold_queue = true;
+                cold_free_queue_.emplace_back(it.slot_idx, hs.slot_gen);
+            }
         }
     }
     stats_.async_writebacks += slot.items.size();
@@ -409,23 +546,24 @@ void QsaKvMem::flush_h2d_batch(std::span<const PendingCopy> items, CudaExecution
             h2d_slot_pending_[ring_idx] = false;
         }
         const std::size_t n = std::min(max_per_wave, items.size() - pos);
+        const auto copy_started = std::chrono::steady_clock::now();
         if (use_mapped_h2d_) {
             auto& slot = mapped_h2d_[ring_idx];
-            for (std::size_t i = 0; i < n; ++i) {
-                const auto& it = items[pos + i];
-                std::memcpy(slot.host_data + i * layer_stride_,
-                            host_layer_ptr(it.host_offset, it.layer), layer_stride_);
-                slot.host_offs[i] = slot_byte_offset(it.slot_idx);
-            }
+            run_parallel_copy(/*is_h2d=*/true, items.data() + pos, n, slot.host_data,
+                              slot.host_offs);
+            const auto copy_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - copy_started)
+                                     .count();
+            if (copy_ns > 0) stats_.h2d_copy_ns += static_cast<std::uint64_t>(copy_ns);
             ops::qsa_kvmem_scatter_h2d(hot_vram_.data(), slot.dev_data, slot.dev_offs,
                                        static_cast<std::uint32_t>(n), layer_stride_, cuda);
         } else {
             auto* base = static_cast<std::byte*>(bounce_h2d_[ring_idx].data());
-            for (std::size_t i = 0; i < n; ++i) {
-                const auto& it = items[pos + i];
-                std::memcpy(base + i * layer_stride_, host_layer_ptr(it.host_offset, it.layer),
-                            layer_stride_);
-            }
+            run_parallel_copy(/*is_h2d=*/true, items.data() + pos, n, base, nullptr);
+            const auto copy_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - copy_started)
+                                     .count();
+            if (copy_ns > 0) stats_.h2d_copy_ns += static_cast<std::uint64_t>(copy_ns);
             for (std::size_t i = 0; i < n; ++i) {
                 const auto& it = items[pos + i];
                 copy_bytes_async(
@@ -437,8 +575,9 @@ void QsaKvMem::flush_h2d_batch(std::span<const PendingCopy> items, CudaExecution
         h2d_slot_done_[ring_idx]->record(cuda.stream());
         h2d_slot_pending_[ring_idx] = true;
         stats_.h2d_bytes += n * layer_stride_;
-        ninfer::qsa_kvmem_live_telemetry().h2d_bytes.store(stats_.h2d_bytes,
-                                                           std::memory_order_relaxed);
+        auto& live = ninfer::qsa_kvmem_live_telemetry();
+        live.h2d_bytes.store(stats_.h2d_bytes, std::memory_order_relaxed);
+        live.h2d_copy_ns.store(stats_.h2d_copy_ns, std::memory_order_relaxed);
         pos += n;
     }
 }
@@ -446,7 +585,56 @@ void QsaKvMem::flush_h2d_batch(std::span<const PendingCopy> items, CudaExecution
 std::uint32_t QsaKvMem::acquire_slot(
     std::uint32_t active_layer, std::vector<PendingCopy>& dirty_d2h,
     std::vector<std::vector<ops::QsaKvMemTablePatch>>& evict_patches) {
+    // 0) O(1) unoccupied free-list fastpath.
+    while (!free_slots_.empty()) {
+        const std::uint32_t idx = free_slots_.back();
+        free_slots_.pop_back();
+        auto& slot = slots_[idx];
+        if (slot.host_offset < 0) {
+            slot.prefill_cold  = false;
+            slot.in_cold_queue = false;
+            ++slot.slot_gen;
+            return idx;
+        }
+    }
+
+    // 1) Prefill Cold-Demote Bypass fastpath: reclaim clean post-D2H Prefill slots
+    //    BEFORE touching clock_hand_ or evicting any Decode hot page.
     bool polled = false;
+    if (prefill_bypass_enabled_) {
+        if (cold_free_queue_.empty()) {
+            poll_async_d2h();
+            polled = true;
+        }
+        while (!cold_free_queue_.empty()) {
+            const auto [idx, gen] = cold_free_queue_.front();
+            cold_free_queue_.pop_front();
+            auto& slot = slots_[idx];
+            if (slot.slot_gen != gen) continue;
+            slot.in_cold_queue = false;
+            if (slot.host_offset < 0) continue;
+            if (!slot.prefill_cold || slot.ref_bit || slot.dirty || slot.d2h_inflight_gen != 0)
+                continue;
+            if (slot.write_pin_epoch == current_write_epoch_) continue;
+            if (slot.layer == active_layer && slot.pin_epoch == current_epoch_) continue;
+            for (const auto& [r, p] : slot.refs) {
+                set_table_resident(slot.layer, r, p, false);
+                evict_patches[slot.layer].push_back({r, p, -1});
+            }
+            slot.refs.clear();
+            clear_resident(slot.layer, slot.host_offset);
+            slot.host_offset      = -1;
+            slot.layer            = UINT32_MAX;
+            slot.d2h_inflight_gen = 0;
+            slot.prefill_cold     = false;
+            ++slot.slot_gen;
+            ++stats_.evictions;
+            ++stats_.prefill_bypass_reclaims;
+            return idx;
+        }
+    }
+
+    // 2) 2Q CLOCK fallback scan.
     for (int pass = 0; pass < 2; ++pass) {
         std::uint32_t scanned     = 0;
         const std::uint32_t limit = num_slots_ * 2 + 1;
@@ -455,7 +643,11 @@ std::uint32_t QsaKvMem::acquire_slot(
             clock_hand_             = (clock_hand_ + 1) % num_slots_;
             ++scanned;
             auto& slot = slots_[idx];
-            if (slot.host_offset < 0) return idx;
+            if (slot.host_offset < 0) {
+                slot.prefill_cold  = false;
+                slot.in_cold_queue = false;
+                return idx;
+            }
             if (slot.write_pin_epoch == current_write_epoch_) continue;
             if (slot.layer == active_layer && slot.pin_epoch == current_epoch_) continue;
             if (slot.d2h_inflight_gen != 0) {
@@ -478,10 +670,13 @@ std::uint32_t QsaKvMem::acquire_slot(
                 evict_patches[slot.layer].push_back({r, p, -1});
             }
             slot.refs.clear();
-            resident_map_.erase(make_key(slot.layer, slot.host_offset));
+            clear_resident(slot.layer, slot.host_offset);
             slot.host_offset      = -1;
             slot.layer            = UINT32_MAX;
             slot.d2h_inflight_gen = 0;
+            slot.prefill_cold     = false;
+            slot.in_cold_queue    = false;
+            ++slot.slot_gen;
             ++stats_.evictions;
             return idx;
         }
@@ -522,17 +717,15 @@ void QsaKvMem::on_mapping_update(std::int32_t row, std::uint32_t logical_begin,
                     --unmapped_count_[uidx];
                 }
                 table_resident_[ridx] = 0;
-                if (const auto it = resident_map_.find(make_key(l, old_o));
-                    it != resident_map_.end()) {
-                    detach_ref(slots_[it->second], row, p);
+                if (const std::uint32_t sidx = find_resident(l, old_o); sidx != kInvalidSlot) {
+                    detach_ref(slots_[sidx], row, p);
                 }
             }
             if (new_o >= 0) {
-                if (const auto it = resident_map_.find(make_key(l, new_o));
-                    it != resident_map_.end()) {
-                    attach_ref(slots_[it->second], row, p);
+                if (const std::uint32_t sidx = find_resident(l, new_o); sidx != kInvalidSlot) {
+                    attach_ref(slots_[sidx], row, p);
                     table_resident_[ridx] = 1;
-                    scratch_patches_[l].push_back({row, p, slot_byte_offset(it->second)});
+                    scratch_patches_[l].push_back({row, p, slot_byte_offset(sidx)});
                 } else {
                     table_resident_[ridx] = 0;
                     ++unmapped_count_[uidx];
@@ -551,28 +744,32 @@ void QsaKvMem::on_mapping_update(std::int32_t row, std::uint32_t logical_begin,
 void QsaKvMem::flush_host_range(std::int64_t offset, std::size_t bytes,
                                 CudaExecutionView execution) {
     if (bytes == 0 || offset < 0) return;
-    drain_all_async_d2h();
-    const std::int64_t end = offset + static_cast<std::int64_t>(bytes);
-    scratch_dirty_d2h_.clear();
-    if ((bytes % record_bytes_) == 0u && (bytes / record_bytes_) <= 256u) {
-        for (std::int64_t off = offset; off < end; off += static_cast<std::int64_t>(record_bytes_)) {
-            for (std::uint32_t l = 0; l < num_layers_; ++l) {
-                if (const auto it = resident_map_.find(make_key(l, off));
-                    it != resident_map_.end()) {
-                    auto& s = slots_[it->second];
-                    if (s.dirty) {
-                        scratch_dirty_d2h_.push_back({it->second, l, off});
-                        s.dirty = false;
-                    }
-                }
+    poll_async_d2h();
+    const std::size_t begin_page = static_cast<std::size_t>(offset) / record_bytes_;
+    const std::size_t end_page   = std::min<std::size_t>(
+        max_host_pages_,
+        (static_cast<std::size_t>(offset) + bytes + record_bytes_ - 1u) / record_bytes_);
+    bool needs_drain = false;
+    for (std::uint32_t l = 0; l < num_layers_ && !needs_drain; ++l) {
+        const std::size_t lbase = static_cast<std::size_t>(l) * max_host_pages_;
+        for (std::size_t p = begin_page; p < end_page; ++p) {
+            const std::uint32_t sidx = page_to_slot_[lbase + p];
+            if (sidx != kInvalidSlot && slots_[sidx].d2h_inflight_gen != 0) {
+                needs_drain = true;
+                break;
             }
         }
-    } else {
-        for (std::uint32_t idx = 0; idx < num_slots_; ++idx) {
-            auto& s = slots_[idx];
-            if (s.host_offset >= 0 && s.dirty && s.host_offset < end &&
-                s.host_offset + static_cast<std::int64_t>(record_bytes_) > offset) {
-                scratch_dirty_d2h_.push_back({idx, s.layer, s.host_offset});
+    }
+    if (needs_drain) drain_all_async_d2h();
+    scratch_dirty_d2h_.clear();
+    for (std::uint32_t l = 0; l < num_layers_; ++l) {
+        const std::size_t lbase = static_cast<std::size_t>(l) * max_host_pages_;
+        for (std::size_t p = begin_page; p < end_page; ++p) {
+            const std::uint32_t sidx = page_to_slot_[lbase + p];
+            if (sidx == kInvalidSlot) continue;
+            auto& s = slots_[sidx];
+            if (s.dirty) {
+                scratch_dirty_d2h_.push_back({sidx, l, s.host_offset});
                 s.dirty = false;
             }
         }
@@ -583,39 +780,45 @@ void QsaKvMem::flush_host_range(std::int64_t offset, std::size_t bytes,
 void QsaKvMem::invalidate_host_range(std::int64_t offset, std::size_t bytes,
                                      CudaExecutionView execution) {
     if (bytes == 0 || offset < 0) return;
-    drain_all_async_d2h();
-    const std::int64_t end = offset + static_cast<std::int64_t>(bytes);
+    poll_async_d2h();
+    const std::size_t begin_page = static_cast<std::size_t>(offset) / record_bytes_;
+    const std::size_t end_page   = std::min<std::size_t>(
+        max_host_pages_,
+        (static_cast<std::size_t>(offset) + bytes + record_bytes_ - 1u) / record_bytes_);
+    bool needs_drain = false;
+    for (std::uint32_t l = 0; l < num_layers_ && !needs_drain; ++l) {
+        const std::size_t lbase = static_cast<std::size_t>(l) * max_host_pages_;
+        for (std::size_t p = begin_page; p < end_page; ++p) {
+            const std::uint32_t sidx = page_to_slot_[lbase + p];
+            if (sidx != kInvalidSlot && slots_[sidx].d2h_inflight_gen != 0) {
+                needs_drain = true;
+                break;
+            }
+        }
+    }
+    if (needs_drain) drain_all_async_d2h();
     for (auto& vp : scratch_patches_) vp.clear();
-    const auto evict_slot = [&](std::uint32_t idx) {
-        auto& s = slots_[idx];
-        for (const auto& [r, p] : s.refs) {
-            set_table_resident(s.layer, r, p, false);
-            scratch_patches_[s.layer].push_back({r, p, -1});
-        }
-        s.refs.clear();
-        resident_map_.erase(make_key(s.layer, s.host_offset));
-        s.host_offset      = -1;
-        s.layer            = UINT32_MAX;
-        s.dirty            = false;
-        s.ref_bit          = false;
-        s.d2h_inflight_gen = 0;
-    };
-    if ((bytes % record_bytes_) == 0u && (bytes / record_bytes_) <= 256u) {
-        for (std::int64_t off = offset; off < end; off += static_cast<std::int64_t>(record_bytes_)) {
-            for (std::uint32_t l = 0; l < num_layers_; ++l) {
-                if (const auto it = resident_map_.find(make_key(l, off));
-                    it != resident_map_.end()) {
-                    evict_slot(it->second);
-                }
-            }
-        }
-    } else {
-        for (std::uint32_t idx = 0; idx < num_slots_; ++idx) {
+    for (std::uint32_t l = 0; l < num_layers_; ++l) {
+        const std::size_t lbase = static_cast<std::size_t>(l) * max_host_pages_;
+        for (std::size_t p = begin_page; p < end_page; ++p) {
+            const std::uint32_t idx = page_to_slot_[lbase + p];
+            if (idx == kInvalidSlot) continue;
             auto& s = slots_[idx];
-            if (s.host_offset >= 0 && s.host_offset < end &&
-                s.host_offset + static_cast<std::int64_t>(record_bytes_) > offset) {
-                evict_slot(idx);
+            for (const auto& [r, lp] : s.refs) {
+                set_table_resident(s.layer, r, lp, false);
+                scratch_patches_[s.layer].push_back({r, lp, -1});
             }
+            s.refs.clear();
+            clear_resident(s.layer, s.host_offset);
+            s.host_offset      = -1;
+            s.layer            = UINT32_MAX;
+            s.dirty            = false;
+            s.ref_bit          = false;
+            s.prefill_cold     = false;
+            s.in_cold_queue    = false;
+            s.d2h_inflight_gen = 0;
+            ++s.slot_gen;
+            free_slots_.push_back(idx);
         }
     }
     for (std::uint32_t l = 0; l < num_layers_; ++l) {
@@ -652,14 +855,14 @@ void QsaKvMem::prepare_write_layers(std::uint32_t layer_begin, std::uint32_t lay
                 const std::int64_t host_off =
                     host_offsets_[static_cast<std::size_t>(w.table_row) * logical_pages_ + p];
                 if (host_off < 0) continue;
-                if (const auto it = resident_map_.find(make_key(layer, host_off));
-                    it != resident_map_.end()) {
-                    auto& slot = slots_[it->second];
+                if (const std::uint32_t sidx = find_resident(layer, host_off); sidx != kInvalidSlot) {
+                    auto& slot = slots_[sidx];
                     if (slot.d2h_inflight_gen != 0) drain_all_async_d2h();
                     slot.pin_epoch = current_epoch_;
                     if (pin_all_layers) slot.write_pin_epoch = current_write_epoch_;
-                    slot.ref_bit = true;
-                    slot.dirty   = true;
+                    slot.ref_bit      = true;
+                    slot.prefill_cold = false;
+                    slot.dirty        = true;
                 }
             }
         }
@@ -670,39 +873,46 @@ void QsaKvMem::prepare_write_layers(std::uint32_t layer_begin, std::uint32_t lay
             if (w.table_row < 0 || w.table_row >= max_rows_ || w.pos_end <= w.pos_begin) continue;
             const std::uint32_t p_first = w.pos_begin / 64u;
             const std::uint32_t p_last  = (w.pos_end - 1u) / 64u;
+            const bool is_prefill_win =
+                prefill_bypass_enabled_ && (w.prefill || (w.pos_end - w.pos_begin >= 64u));
             for (std::uint32_t p = p_first; p <= p_last; ++p) {
                 const std::int64_t host_off =
                     host_offsets_[static_cast<std::size_t>(w.table_row) * logical_pages_ + p];
                 if (host_off < 0)
                     throw std::logic_error("QsaKvMem::prepare_write_pages: unmapped logical page");
-                const auto key = make_key(layer, host_off);
-                if (const auto it = resident_map_.find(key); it != resident_map_.end()) {
-                    auto& slot = slots_[it->second];
+                if (const std::uint32_t sidx = find_resident(layer, host_off); sidx != kInvalidSlot) {
+                    auto& slot = slots_[sidx];
                     if (slot.d2h_inflight_gen != 0) drain_all_async_d2h();
                     slot.pin_epoch = current_epoch_;
                     if (pin_all_layers) slot.write_pin_epoch = current_write_epoch_;
-                    slot.ref_bit = true;
-                    slot.dirty   = true;
+                    slot.ref_bit      = true;
+                    slot.prefill_cold = false;
+                    slot.dirty        = true;
                     if (!is_table_resident(layer, w.table_row, p)) {
                         attach_ref(slot, w.table_row, p);
                         set_table_resident(layer, w.table_row, p, true);
-                        scratch_patches_[layer].push_back(
-                            {w.table_row, p, slot_byte_offset(it->second)});
+                        scratch_patches_[layer].push_back({w.table_row, p, slot_byte_offset(sidx)});
                     }
                     continue;
                 }
                 const std::uint32_t slot_idx =
                     acquire_slot(layer, scratch_dirty_d2h_, scratch_patches_);
-                auto& slot       = slots_[slot_idx];
-                slot.host_offset = host_off;
-                slot.layer       = layer;
-                slot.pin_epoch   = current_epoch_;
+                // Keep Attention Sinks (p < 2, first 128 tok) and partial tail pages warm;
+                // demote all completed interior Prefill pages so post-D2H they recycle in cold_free_queue_.
+                const bool cold_prefill_page =
+                    is_prefill_win && (p >= 2u) && ((p + 1u) * 64u <= w.pos_end);
+                auto& slot         = slots_[slot_idx];
+                slot.host_offset   = host_off;
+                slot.layer         = layer;
+                slot.pin_epoch     = current_epoch_;
                 if (pin_all_layers) slot.write_pin_epoch = current_write_epoch_;
-                slot.ref_bit = true;
-                slot.dirty   = true;
+                slot.ref_bit       = !cold_prefill_page;
+                slot.prefill_cold  = cold_prefill_page;
+                slot.in_cold_queue = false;
+                slot.dirty         = true;
                 attach_ref(slot, w.table_row, p);
                 set_table_resident(layer, w.table_row, p, true);
-                resident_map_.emplace(key, slot_idx);
+                set_resident(layer, host_off, slot_idx);
                 scratch_patches_[layer].push_back({w.table_row, p, slot_byte_offset(slot_idx)});
                 if (p == p_first && (w.pos_begin % 64u) != 0u) {
                     scratch_fetch_h2d_.push_back({slot_idx, layer, host_off});
@@ -746,12 +956,12 @@ void QsaKvMem::enqueue_completed_writebacks(std::span<const QsaWriteWindow> wind
                 const std::int64_t host_off =
                     host_offsets_[static_cast<std::size_t>(w.table_row) * logical_pages_ + p];
                 if (host_off < 0) continue;
-                const auto it = resident_map_.find(make_key(l, host_off));
-                if (it == resident_map_.end()) continue;
-                auto& s = slots_[it->second];
+                const std::uint32_t sidx = find_resident(l, host_off);
+                if (sidx == kInvalidSlot) continue;
+                auto& s = slots_[sidx];
                 if (!s.dirty || s.d2h_inflight_gen != 0) continue;
                 s.d2h_inflight_gen = UINT64_MAX;
-                scratch_async_d2h_.push_back({it->second, l, host_off});
+                scratch_async_d2h_.push_back({sidx, l, host_off});
             }
         }
     }
@@ -806,8 +1016,8 @@ void QsaKvMem::materialize(std::uint32_t layer, const ops::QsaBlockSelection& se
             live.materialize_calls.store(stats_.materialize_calls, std::memory_order_relaxed);
             live.zero_miss_fast.store(stats_.zero_miss_fastpaths, std::memory_order_relaxed);
             live.zero_sync_fast.store(stats_.zero_sync_fastpaths, std::memory_order_relaxed);
-            live.slots_used.store(resident_map_.size(), std::memory_order_relaxed);
-            live.hot_used_bytes.store(resident_map_.size() * layer_stride_,
+            live.slots_used.store(resident_count_, std::memory_order_relaxed);
+            live.hot_used_bytes.store(resident_count_ * layer_stride_,
                                       std::memory_order_relaxed);
         }
         return;
@@ -836,8 +1046,8 @@ void QsaKvMem::materialize_ragged(std::uint32_t layer, const ops::QsaBlockSelect
             live.materialize_calls.store(stats_.materialize_calls, std::memory_order_relaxed);
             live.zero_miss_fast.store(stats_.zero_miss_fastpaths, std::memory_order_relaxed);
             live.zero_sync_fast.store(stats_.zero_sync_fastpaths, std::memory_order_relaxed);
-            live.slots_used.store(resident_map_.size(), std::memory_order_relaxed);
-            live.hot_used_bytes.store(resident_map_.size() * layer_stride_,
+            live.slots_used.store(resident_count_, std::memory_order_relaxed);
+            live.hot_used_bytes.store(resident_count_ * layer_stride_,
                                       std::memory_order_relaxed);
         }
         return;
@@ -982,6 +1192,7 @@ void QsaKvMem::materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectA
         misses   = reinterpret_cast<const std::uint32_t*>(hst_base + 256 + bmp_bytes);
     }
 
+    const auto cpu_started = std::chrono::steady_clock::now();
     // 1) Pin EVERY used page (hits + write pages) to current_epoch_ so eviction NEVER drops a
     //    page required by the upcoming qsa_sparse_gqa launch.
     ++current_epoch_;
@@ -997,11 +1208,12 @@ void QsaKvMem::materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectA
                 const std::int64_t host_off =
                     host_offsets_[static_cast<std::size_t>(r) * logical_pages_ + p];
                 if (host_off < 0) continue;
-                if (const auto it = resident_map_.find(make_key(layer, host_off));
-                    it != resident_map_.end()) {
-                    auto& slot     = slots_[it->second];
-                    slot.pin_epoch = current_epoch_;
-                    slot.ref_bit   = true;
+                if (const std::uint32_t sidx = find_resident(layer, host_off); sidx != kInvalidSlot) {
+                    auto& slot = slots_[sidx];
+                    if (!slot.ref_bit) ++stats_.twoq_promotions;
+                    slot.pin_epoch    = current_epoch_;
+                    slot.ref_bit      = true;
+                    slot.prefill_cold = false;
                 }
             }
         }
@@ -1021,27 +1233,32 @@ void QsaKvMem::materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectA
         if (host_off < 0) {
             throw std::logic_error("QsaKvMem::materialize: indexer selected unmapped logical page");
         }
-        const auto key = make_key(layer, host_off);
-        if (const auto it = resident_map_.find(key); it != resident_map_.end()) {
-            auto& slot     = slots_[it->second];
-            slot.pin_epoch = current_epoch_;
-            slot.ref_bit   = true;
+        if (const std::uint32_t sidx = find_resident(layer, host_off); sidx != kInvalidSlot) {
+            auto& slot = slots_[sidx];
+            if (!slot.ref_bit) ++stats_.twoq_promotions;
+            slot.pin_epoch    = current_epoch_;
+            slot.ref_bit      = true;
+            slot.prefill_cold = false;
             attach_ref(slot, r, p);
             set_table_resident(layer, r, p, true);
-            scratch_patches_[layer].push_back({r, p, slot_byte_offset(it->second)});
+            scratch_patches_[layer].push_back({r, p, slot_byte_offset(sidx)});
             continue;
         }
         const std::uint32_t slot_idx =
             acquire_slot(layer, scratch_dirty_d2h_, scratch_patches_);
-        auto& slot       = slots_[slot_idx];
-        slot.host_offset = host_off;
-        slot.layer       = layer;
-        slot.pin_epoch   = current_epoch_;
-        slot.ref_bit     = true;
-        slot.dirty       = false;
+        auto& slot         = slots_[slot_idx];
+        slot.host_offset   = host_off;
+        slot.layer         = layer;
+        slot.pin_epoch     = current_epoch_;
+        // 2Q Probation: new misses start with ref_bit=false (protected this step by pin_epoch),
+        // and promote to Protected (ref_bit=true) on their second hit!
+        slot.ref_bit       = !twoq_enabled_;
+        slot.prefill_cold  = false;
+        slot.in_cold_queue = false;
+        slot.dirty         = false;
         attach_ref(slot, r, p);
         set_table_resident(layer, r, p, true);
-        resident_map_.emplace(key, slot_idx);
+        set_resident(layer, host_off, slot_idx);
         scratch_fetch_h2d_.push_back({slot_idx, layer, host_off});
         scratch_patches_[layer].push_back({r, p, slot_byte_offset(slot_idx)});
         ++stats_.page_misses;
@@ -1053,6 +1270,11 @@ void QsaKvMem::materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectA
     for (std::uint32_t l = 0; l < num_layers_; ++l) {
         if (!scratch_patches_[l].empty()) apply_patches(l, scratch_patches_[l], cuda);
     }
+    const auto cpu_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - cpu_started)
+                            .count();
+    if (cpu_ns > 0) stats_.materialize_cpu_ns += static_cast<std::uint64_t>(cpu_ns);
+
     auto& live = ninfer::qsa_kvmem_live_telemetry();
     live.materialize_calls.store(stats_.materialize_calls, std::memory_order_relaxed);
     live.zero_miss_fast.store(stats_.zero_miss_fastpaths, std::memory_order_relaxed);
@@ -1060,8 +1282,11 @@ void QsaKvMem::materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectA
     live.mapped_spin_waits.store(stats_.mapped_spin_waits, std::memory_order_relaxed);
     live.page_misses.store(stats_.page_misses, std::memory_order_relaxed);
     live.evictions.store(stats_.evictions, std::memory_order_relaxed);
-    live.slots_used.store(resident_map_.size(), std::memory_order_relaxed);
-    live.hot_used_bytes.store(resident_map_.size() * layer_stride_, std::memory_order_relaxed);
+    live.prefill_bypass_reclaims.store(stats_.prefill_bypass_reclaims, std::memory_order_relaxed);
+    live.twoq_promotions.store(stats_.twoq_promotions, std::memory_order_relaxed);
+    live.materialize_cpu_ns.store(stats_.materialize_cpu_ns, std::memory_order_relaxed);
+    live.slots_used.store(resident_count_, std::memory_order_relaxed);
+    live.hot_used_bytes.store(resident_count_ * layer_stride_, std::memory_order_relaxed);
 }
 
 } // namespace ninfer::models::qwen4

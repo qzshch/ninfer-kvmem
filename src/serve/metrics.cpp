@@ -666,6 +666,24 @@ std::string Metrics::render(const EngineSnapshot& snapshot, const ServiceSnapsho
         out << "ninfer_kvmem_l1_transfer_bytes_total{direction=\"h2d\"} " << kvmem.h2d_bytes << '\n'
             << "ninfer_kvmem_l1_transfer_bytes_total{direction=\"d2h\"} " << kvmem.d2h_bytes
             << '\n';
+        counter("kvmem_l1_prefill_bypass_reclaims_total", kvmem.prefill_bypass_reclaims,
+                "QsaKvMem L1 slots reclaimed from Prefill cold ring without evicting Decode hot pages.");
+        counter("kvmem_l1_twoq_promotions_total", kvmem.twoq_promotions,
+                "QsaKvMem L1 2Q probation-to-protected promotions.");
+        out << "# HELP ninfer_kvmem_l1_h2d_copy_seconds_total Cumulative CPU memcpy seconds for L2->L1 H2D staging.\n"
+            << "# TYPE ninfer_kvmem_l1_h2d_copy_seconds_total counter\n"
+            << "ninfer_kvmem_l1_h2d_copy_seconds_total "
+            << (static_cast<double>(kvmem.h2d_copy_ns) * 1e-9) << '\n';
+        out << "# HELP ninfer_kvmem_l1_materialize_cpu_seconds_total Cumulative CPU seconds in QsaKvMem materialize post-readback.\n"
+            << "# TYPE ninfer_kvmem_l1_materialize_cpu_seconds_total counter\n"
+            << "ninfer_kvmem_l1_materialize_cpu_seconds_total "
+            << (static_cast<double>(kvmem.materialize_cpu_ns) * 1e-9) << '\n';
+        gauge("kvmem_l1_prefill_bypass_enabled", kvmem.prefill_bypass_enabled ? 1 : 0,
+              "Whether QsaKvMem Prefill cold-demote bypass ring is enabled.");
+        gauge("kvmem_l1_twoq_enabled", kvmem.twoq_enabled ? 1 : 0,
+              "Whether QsaKvMem 2Q probation-to-protected admission is enabled.");
+        gauge("kvmem_l1_copy_threads", kvmem.copy_threads,
+              "Configured QsaKvMem parallel CPU memcpy thread count.");
     }
     const auto attr = ninfer::optimization_attribution_telemetry().snapshot();
     gauge("qsa_indexer_key_fp8", attr.indexer_fp8_enabled ? 1 : 0,
@@ -676,8 +694,26 @@ std::string Metrics::render(const EngineSnapshot& snapshot, const ServiceSnapsho
     if (attr.ple_host_reserve_bytes)
         gauge("ple_host_reserve_bytes", attr.ple_host_reserve_bytes,
               "Configured PLE Host RAM reserve in bytes.");
+    gauge("context_migration_async_worker_enabled", attr.context_async_worker_enabled ? 1 : 0,
+          "Whether ContextMigration background NVMe/bounce worker thread is enabled.");
+    header("context_migration_submits_total", "counter",
+           "ContextMigration submit calls broken down by execution path.");
+    out << "ninfer_context_migration_submits_total{mode=\"async\"} "
+        << attr.context_async_submits << '\n'
+        << "ninfer_context_migration_submits_total{mode=\"sync\"} "
+        << attr.context_sync_submits << '\n';
+    out << "# HELP ninfer_context_migration_submit_seconds_total Cumulative rank-thread seconds spent in ContextMigration::submit().\n"
+        << "# TYPE ninfer_context_migration_submit_seconds_total counter\n"
+        << "ninfer_context_migration_submit_seconds_total "
+        << (static_cast<double>(attr.context_submit_ns) * 1e-9) << '\n';
+    out << "# HELP ninfer_context_migration_worker_seconds_total Cumulative background worker seconds executing NVMe/bounce transfers.\n"
+        << "# TYPE ninfer_context_migration_worker_seconds_total counter\n"
+        << "ninfer_context_migration_worker_seconds_total "
+        << (static_cast<double>(attr.context_worker_ns) * 1e-9) << '\n';
     gauge("spec_suffix_enabled", attr.suffix_enabled ? 1 : 0,
           "Whether CPU context suffix matching speculative drafting is enabled.");
+    gauge("spec_suffix_max_probes", attr.suffix_max_probes,
+          "Configured SuffixMatcher maximum hash-chain probe depth.");
     if (attr.suffix_enabled || attr.suffix_rounds_dflash || attr.suffix_rounds_hybrid ||
         attr.suffix_rounds_full_skip) {
         header("spec_suffix_rounds_total", "counter",

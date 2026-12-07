@@ -20,8 +20,15 @@ struct QsaKvMemTelemetrySnapshot {
     std::uint64_t evictions         = 0;
     std::uint64_t dirty_writebacks  = 0;
     std::uint64_t async_writebacks  = 0;
-    std::uint64_t h2d_bytes         = 0;
-    std::uint64_t d2h_bytes         = 0;
+    std::uint64_t h2d_bytes               = 0;
+    std::uint64_t d2h_bytes               = 0;
+    std::uint64_t prefill_bypass_reclaims = 0;
+    std::uint64_t twoq_promotions         = 0;
+    std::uint64_t h2d_copy_ns             = 0;
+    std::uint64_t materialize_cpu_ns      = 0;
+    bool prefill_bypass_enabled           = false;
+    bool twoq_enabled                     = false;
+    std::uint64_t copy_threads            = 1;
 };
 
 struct QsaKvMemLiveTelemetry {
@@ -41,6 +48,13 @@ struct QsaKvMemLiveTelemetry {
     std::atomic<std::uint64_t> async_writebacks{0};
     std::atomic<std::uint64_t> h2d_bytes{0};
     std::atomic<std::uint64_t> d2h_bytes{0};
+    std::atomic<std::uint64_t> prefill_bypass_reclaims{0};
+    std::atomic<std::uint64_t> twoq_promotions{0};
+    std::atomic<std::uint64_t> h2d_copy_ns{0};
+    std::atomic<std::uint64_t> materialize_cpu_ns{0};
+    std::atomic<std::uint64_t> prefill_bypass_enabled{0};
+    std::atomic<std::uint64_t> twoq_enabled{0};
+    std::atomic<std::uint64_t> copy_threads{1};
 
     [[nodiscard]] QsaKvMemTelemetrySnapshot snapshot() const noexcept {
         return {
@@ -58,8 +72,15 @@ struct QsaKvMemLiveTelemetry {
             .evictions         = evictions.load(std::memory_order_relaxed),
             .dirty_writebacks  = dirty_writebacks.load(std::memory_order_relaxed),
             .async_writebacks  = async_writebacks.load(std::memory_order_relaxed),
-            .h2d_bytes         = h2d_bytes.load(std::memory_order_relaxed),
-            .d2h_bytes         = d2h_bytes.load(std::memory_order_relaxed),
+            .h2d_bytes               = h2d_bytes.load(std::memory_order_relaxed),
+            .d2h_bytes               = d2h_bytes.load(std::memory_order_relaxed),
+            .prefill_bypass_reclaims = prefill_bypass_reclaims.load(std::memory_order_relaxed),
+            .twoq_promotions         = twoq_promotions.load(std::memory_order_relaxed),
+            .h2d_copy_ns             = h2d_copy_ns.load(std::memory_order_relaxed),
+            .materialize_cpu_ns      = materialize_cpu_ns.load(std::memory_order_relaxed),
+            .prefill_bypass_enabled  = prefill_bypass_enabled.load(std::memory_order_relaxed) != 0,
+            .twoq_enabled            = twoq_enabled.load(std::memory_order_relaxed) != 0,
+            .copy_threads            = copy_threads.load(std::memory_order_relaxed),
         };
     }
 };
@@ -84,9 +105,15 @@ struct OptimizationAttributionSnapshot {
     std::uint64_t step_ns_full_skip      = 0;
     std::uint64_t step_ns_hybrid         = 0;
     std::uint64_t step_ns_dflash         = 0;
-    bool indexer_fp8_enabled             = false;
-    std::uint64_t indexer_page_bytes     = 0;
-    std::uint64_t ple_host_reserve_bytes = 0;
+    bool indexer_fp8_enabled               = false;
+    std::uint64_t indexer_page_bytes       = 0;
+    std::uint64_t ple_host_reserve_bytes   = 0;
+    std::uint64_t suffix_max_probes        = 32;
+    bool context_async_worker_enabled      = false;
+    std::uint64_t context_async_submits    = 0;
+    std::uint64_t context_sync_submits     = 0;
+    std::uint64_t context_submit_ns        = 0;
+    std::uint64_t context_worker_ns        = 0;
 };
 
 struct OptimizationAttributionTelemetry {
@@ -107,6 +134,12 @@ struct OptimizationAttributionTelemetry {
     std::atomic<std::uint64_t> indexer_fp8_enabled{0};
     std::atomic<std::uint64_t> indexer_page_bytes{0};
     std::atomic<std::uint64_t> ple_host_reserve_bytes{0};
+    std::atomic<std::uint64_t> suffix_max_probes{32};
+    std::atomic<std::uint64_t> context_async_worker_enabled{0};
+    std::atomic<std::uint64_t> context_async_submits{0};
+    std::atomic<std::uint64_t> context_sync_submits{0};
+    std::atomic<std::uint64_t> context_submit_ns{0};
+    std::atomic<std::uint64_t> context_worker_ns{0};
 
     [[nodiscard]] OptimizationAttributionSnapshot snapshot() const noexcept {
         return {
@@ -124,9 +157,15 @@ struct OptimizationAttributionTelemetry {
             .step_ns_full_skip       = step_ns_full_skip.load(std::memory_order_relaxed),
             .step_ns_hybrid          = step_ns_hybrid.load(std::memory_order_relaxed),
             .step_ns_dflash          = step_ns_dflash.load(std::memory_order_relaxed),
-            .indexer_fp8_enabled     = indexer_fp8_enabled.load(std::memory_order_relaxed) != 0,
-            .indexer_page_bytes      = indexer_page_bytes.load(std::memory_order_relaxed),
-            .ple_host_reserve_bytes  = ple_host_reserve_bytes.load(std::memory_order_relaxed),
+            .indexer_fp8_enabled          = indexer_fp8_enabled.load(std::memory_order_relaxed) != 0,
+            .indexer_page_bytes           = indexer_page_bytes.load(std::memory_order_relaxed),
+            .ple_host_reserve_bytes       = ple_host_reserve_bytes.load(std::memory_order_relaxed),
+            .suffix_max_probes            = suffix_max_probes.load(std::memory_order_relaxed),
+            .context_async_worker_enabled = context_async_worker_enabled.load(std::memory_order_relaxed) != 0,
+            .context_async_submits        = context_async_submits.load(std::memory_order_relaxed),
+            .context_sync_submits         = context_sync_submits.load(std::memory_order_relaxed),
+            .context_submit_ns            = context_submit_ns.load(std::memory_order_relaxed),
+            .context_worker_ns            = context_worker_ns.load(std::memory_order_relaxed),
         };
     }
 };
