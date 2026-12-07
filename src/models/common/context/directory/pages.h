@@ -267,6 +267,7 @@ public:
     [[nodiscard]] bool drop_device_replica(PageId, std::uint32_t rank) noexcept;
     [[nodiscard]] bool drop_device_replica(PageId) noexcept;
     [[nodiscard]] bool can_drop_host_replica(PageId, std::uint32_t rank) const noexcept;
+    [[nodiscard]] bool has_droppable_host_replica(PageId) const noexcept;
     [[nodiscard]] bool drop_host_replica(PageId, std::uint32_t rank) noexcept;
     [[nodiscard]] bool host_replica_current(PageId) const noexcept;
 

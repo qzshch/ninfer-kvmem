@@ -1532,6 +1532,13 @@ public:
             const auto& target_demand     = target_assessment.demand;
             auto plans                    = session.plan_reclaim(allowed, excluded, target_demand);
             Evaluation evaluation{.cursor = &cursor};
+            if constexpr (requires { Session::reclaim_plan_reusable_for_host(); }) {
+                if (Session::reclaim_plan_reusable_for_host() && excluded.empty() &&
+                    plans.inventory) {
+                    evaluation.host.emplace(typename Evaluation::Host{
+                        all_host_allowed, {plans.releases, plans.inventory}});
+                }
+            }
             using Demotion = typename decltype(plans.demotions)::value_type;
 
             struct Action {

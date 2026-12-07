@@ -960,6 +960,16 @@ bool PageDirectory::can_drop_host_replica(PageId handle, std::uint32_t rank) con
             (found->device && found->device->columns >= page.required_columns));
 }
 
+bool PageDirectory::has_droppable_host_replica(PageId handle) const noexcept {
+    if (!valid(handle)) return false;
+    const auto& page = pages_[handle.index];
+    return std::any_of(page.parts.begin(), page.parts.end(), [&](const Part& local) {
+        return local.host && !local.host->readers && !local.backing_up &&
+               (page.references == 0 ||
+                (local.device && local.device->columns >= page.required_columns));
+    });
+}
+
 bool PageDirectory::drop_host_replica(PageId handle, std::uint32_t rank) noexcept {
     if (!can_drop_host_replica(handle, rank)) return false;
     auto& local = part(pages_[handle.index], rank);

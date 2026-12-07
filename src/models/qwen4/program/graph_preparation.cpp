@@ -28,9 +28,13 @@ GraphPreparationPlan describe_graph_preparation(const EngineOptions& options,
         for (const auto& layer : plan->description().layers) {
             out.ordinary.push_back(
                 plan->graph_plan(layer.bank, moe::decode_geometry(batches, batch, 1)));
-            if (out.narrow_dflash)
+            if (out.narrow_dflash) {
                 out.verify.push_back(
                     plan->graph_plan(layer.bank, moe::decode_geometry(batches, batch, 4)));
+                if (options.speculative.draft_tokens >= 6U)
+                    out.verify.push_back(
+                        plan->graph_plan(layer.bank, moe::decode_geometry(batches, batch, 6)));
+            }
             if (options.speculative.draft_tokens)
                 out.verify.push_back(plan->graph_plan(
                     layer.bank,

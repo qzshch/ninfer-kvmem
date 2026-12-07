@@ -332,14 +332,24 @@ std::vector<Image> SessionImpl::checkpoint_images(std::span<const CheckpointHand
 std::vector<context::PageId>
 SessionImpl::checkpoint_pages(std::span<const CheckpointHandle> records, std::uint32_t pool) const {
     std::vector<context::PageId> pages;
-    std::unordered_set<std::uint32_t> seen;
+    if (records.empty()) return pages;
+    std::vector<std::uint8_t> seen;
+    std::vector<context::PageId> scratch;
+    const auto& histories = directory.pool(pool).histories();
     for (const auto handle : records) {
         if (!checkpoints.valid(handle)) continue;
-        const auto& prefix    = checkpoints.at(handle).snapshot.prefix(pool);
-        const auto& histories = directory.pool(pool).histories();
-        for (std::uint32_t i = 0; i < context::kv_pages_for_frontier(prefix.frontier()); ++i) {
-            const auto page = histories.logical_page(prefix.history(), i);
-            if (seen.insert(page.index).second) pages.push_back(page);
+        const auto& prefix = checkpoints.at(handle).snapshot.prefix(pool);
+        const auto count   = context::kv_pages_for_frontier(prefix.frontier());
+        if (!count) continue;
+        scratch.clear();
+        histories.copy_logical_pages(prefix.history(), 0, count, scratch);
+        for (const auto page : scratch) {
+            if (page.index >= seen.size())
+                seen.resize(std::max<std::size_t>(page.index + 1, seen.size() * 2), 0);
+            if (!seen[page.index]) {
+                seen[page.index] = 1;
+                pages.push_back(page);
+            }
         }
     }
     return pages;
@@ -779,33 +789,47 @@ std::size_t Session::release_redundant_host(std::span<const CheckpointHandle> ex
                                             std::optional<SequenceHandle> keep) {
     auto& session = *impl_;
     if (!detail::has_host(session)) return 0;
-    std::unordered_set<std::uint32_t> protected_images;
-    for (const auto image : session.checkpoint_images(excluded))
-        protected_images.insert(image.index);
+    std::vector<std::uint8_t> protected_images;
+    for (const auto image : session.checkpoint_images(excluded)) {
+        if (image.index >= protected_images.size())
+            protected_images.resize(
+                std::max<std::size_t>(image.index + 1, protected_images.size() * 2), 0);
+        protected_images[image.index] = 1;
+    }
     std::vector<CheckpointHandle> all;
+    all.reserve(session.checkpoints.size());
     for (std::uint32_t i = 0; i < session.checkpoints.size(); ++i) {
         const auto handle = session.checkpoints.handle(i);
         if (session.checkpoints.valid(handle)) all.push_back(handle);
     }
     std::size_t released_bytes = 0;
+    auto& states               = session.directory.states();
     for (const auto image : session.checkpoint_images(all)) {
-        if (protected_images.contains(image.index) ||
+        if ((image.index < protected_images.size() && protected_images[image.index]) ||
             (keep && session.valid(*keep) && session.sequence(*keep).continuation.image == image))
             continue;
+        if (!states.device_resident(image) || !states.host_resident(image)) continue;
         const auto records =
             session.directory.state_release(image).replicas(context::ContextMemory::Host);
         const auto bytes = session.directory.released_bytes(records);
-        if (session.directory.states().drop_host_replica(image)) released_bytes += bytes;
+        if (states.drop_host_replica(image)) released_bytes += bytes;
     }
+    std::vector<context::RecordRelease> host_records;
     for (std::uint16_t pool = 0; pool < session.directory.pool_count(); ++pool) {
-        std::unordered_set<std::uint32_t> protected_pages;
-        for (const auto page : session.checkpoint_pages(excluded, pool))
-            protected_pages.insert(page.index);
+        std::vector<std::uint8_t> protected_pages;
+        for (const auto page : session.checkpoint_pages(excluded, pool)) {
+            if (page.index >= protected_pages.size())
+                protected_pages.resize(
+                    std::max<std::size_t>(page.index + 1, protected_pages.size() * 2), 0);
+            protected_pages[page.index] = 1;
+        }
         auto& pages = session.directory.pool(pool).pages();
         for (const auto page : session.checkpoint_pages(all, pool)) {
-            if (protected_pages.contains(page.index)) continue;
-            const auto records = pages.records(page, context::ContextMemory::Host);
-            for (const auto& record : records) {
+            if (page.index < protected_pages.size() && protected_pages[page.index]) continue;
+            if (!pages.has_droppable_host_replica(page)) continue;
+            host_records.clear();
+            pages.append_records(page, context::ContextMemory::Host, host_records);
+            for (const auto& record : host_records) {
                 const auto size = session.directory.records()
                                       .pool(record.domain)
                                       .resolve(record.allocation)

@@ -324,8 +324,11 @@ std::optional<ExecutionPlan> plan_execution(
         if (required > available) return {};
         auto geometries = moe::decode_geometries(*out.batches, o.speculative.draft_tokens + 1);
         if (out.shape.narrow_dflash_targets)
-            for (auto rows : out.batches->graph_rows())
+            for (auto rows : out.batches->graph_rows()) {
                 geometries.push_back(moe::decode_geometry(*out.batches, rows, 4));
+                if (o.speculative.draft_tokens >= 6U)
+                    geometries.push_back(moe::decode_geometry(*out.batches, rows, 6));
+            }
         out.moe =
             prototype->resolve(available - required, out.persistent.buffers.batch.max_positions,
                                geometries, o.moe.cpu_workers);

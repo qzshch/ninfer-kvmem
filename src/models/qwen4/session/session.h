@@ -418,6 +418,10 @@ public:
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
                                                   std::span<const CheckpointHandle>,
                                                   const ContextDemand&) const;
+    // plan_reclaim()'s releases/inventory are built from demand-independent physical facts,
+    // so ResourceManager::reclaim() can reuse them directly for Host-victim planning when
+    // excluded is empty instead of constructing a second PhysicalReclaim.
+    [[nodiscard]] static constexpr bool reclaim_plan_reusable_for_host() noexcept { return true; }
     [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
     plan_releases(std::span<const CheckpointHandle>, std::span<const CheckpointHandle>,
                   const ContextDemand&) const;

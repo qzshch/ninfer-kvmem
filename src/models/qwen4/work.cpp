@@ -13,7 +13,12 @@ namespace ninfer::models::qwen4 {
 std::shared_ptr<const speculative::DecodeGraphRoutes>
 make_decode_routes(const ExecutionShape& shape, const BatchExecutionPlan& batches) {
     if (batches.graph_shapes().empty()) return {};
-    const std::array narrow_widths{4U, shape.draft_tokens + 1};
+    std::vector<std::uint32_t> narrow_widths;
+    if (shape.narrow_dflash_targets) {
+        narrow_widths.push_back(4U);
+        if (shape.draft_tokens >= 6U) narrow_widths.push_back(6U);
+        narrow_widths.push_back(shape.draft_tokens + 1U);
+    }
     const auto widths = shape.narrow_dflash_targets ? std::span<const std::uint32_t>(narrow_widths)
                                                     : std::span<const std::uint32_t>{};
     return std::make_shared<const speculative::DecodeGraphRoutes>(batches, shape.speculative,
