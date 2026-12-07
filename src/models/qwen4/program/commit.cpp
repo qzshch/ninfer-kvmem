@@ -56,6 +56,17 @@ void RankProgramImpl::commit_mtp(const Commit& commit) {
         graphs->commit(*compute->graph_route, rebuild_history, count_tokens);
     else
         execute_mtp_commit(batch, width, rebuild_history, count_tokens);
+    if (resources.kvmem) {
+        std::vector<QsaWriteWindow> committed;
+        committed.reserve(rows.size());
+        for (std::size_t b = 0; b < rows.size(); ++b) {
+            if (commit.rows[b].accepted == 0) continue;
+            committed.push_back({static_cast<std::int32_t>(rows[b].main_table.index),
+                                 rows[b].main_frontier,
+                                 rows[b].main_frontier + commit.rows[b].accepted});
+        }
+        resources.kvmem->enqueue_completed_writebacks(committed, cuda);
+    }
 }
 
 void RankProgramImpl::execute_mtp_commit(std::int32_t batch, std::int32_t width,
@@ -195,6 +206,17 @@ void RankProgramImpl::commit_dflash(const Commit& commit) {
         graphs->commit(*f.graph_route, false, count_tokens);
     else
         execute_dflash_commit(batch, dimension(f.tokens), count_tokens);
+    if (resources.kvmem) {
+        std::vector<QsaWriteWindow> committed;
+        committed.reserve(f.rows.size());
+        for (std::size_t b = 0; b < f.rows.size(); ++b) {
+            if (commit.rows[b].accepted == 0) continue;
+            committed.push_back({static_cast<std::int32_t>(f.rows[b].main_table.index),
+                                 f.rows[b].main_frontier,
+                                 f.rows[b].main_frontier + commit.rows[b].accepted});
+        }
+        resources.kvmem->enqueue_completed_writebacks(committed, cuda);
+    }
 }
 
 void RankProgramImpl::execute_dflash_commit(int batch, int width, bool count_tokens,

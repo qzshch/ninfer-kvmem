@@ -7,8 +7,11 @@
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/qsa_kvmem.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -24,34 +27,41 @@ struct QsaWriteWindow {
 struct QsaKvMemStats {
     std::uint64_t materialize_calls   = 0;
     std::uint64_t zero_miss_fastpaths = 0;
+    std::uint64_t zero_sync_fastpaths = 0;
     std::uint64_t page_misses         = 0;
     std::uint64_t evictions           = 0;
     std::uint64_t dirty_writebacks    = 0;
+    std::uint64_t async_writebacks    = 0;
     std::uint64_t write_page_loads    = 0;
     std::uint64_t h2d_bytes           = 0;
     std::uint64_t d2h_bytes           = 0;
 };
 
 struct QsaKvMemConfig {
-    bool enabled              = false;
-    std::size_t hot_vram_bytes = 768ULL << 20;  // 768 MiB unified single-layer hot KV VRAM pool
+    bool enabled               = false;
+    std::size_t hot_vram_bytes = 2560ULL << 20; // 2.5 GiB unified single-layer hot KV VRAM pool
     std::size_t host_kv_bytes  = 16ULL << 30;   // 16 GiB canonical pageable Host KV backing (4x512K)
 };
 
 [[nodiscard]] QsaKvMemConfig qsa_kvmem_config_from_env();
 
-// Unified per-layer dynamic KVMem manager for Qwen4 QSA (M2).
+// Unified per-layer dynamic KVMem manager for Qwen4 QSA (M2 / M2.1).
 // - Canonical 10-layer K/V records (514 KiB/page) live in pageable Host RAM (`host_backing_`).
 // - Hot single-layer K/V pages (51.4 KiB/layer) live in a unified VRAM pool (`hot_vram_`).
 // - Indexer Keys (40 KiB/page) stay 100% resident in VRAM (`QsaCache::indexer_tables()`).
 // - Keyed by (layer, host_offset) for automatic shared-prefix zero-duplication and COW safety.
+// - M2.1: O(1) zero-sync fastpath (`unmapped_count_ == 0`), 4-slot non-blocking H2D ring,
+//   background `d2h_stream_` write-through of completed pages, and segmented CUDA Graph support.
 class QsaKvMem final : public context::ContextKvMemHooks {
 public:
     QsaKvMem(DeviceContext& device, const QsaCacheLayout& layout, std::size_t hot_vram_bytes,
              std::size_t host_kv_bytes);
+    ~QsaKvMem() override;
 
     // Bind QsaCache's 10 per-layer GPU execution tables once QsaCache is constructed.
     void bind_tables(context::ExecutionTableStorage& kv_tables);
+    // Reset all GPU KV page tables to -1 (used after GraphInputs warmup/capture).
+    void reset_tables();
 
     [[nodiscard]] MemorySpan hot_vram() noexcept { return hot_vram_.span(); }
     [[nodiscard]] std::size_t hot_vram_bytes() const noexcept { return hot_vram_.size(); }
@@ -73,9 +83,19 @@ public:
     void invalidate_host_range(std::int64_t offset, std::size_t bytes,
                                CudaExecutionView execution) override;
 
-    // Execution hooks (called on compute stream inside QsaRun):
+    // Step-level active row hint for O(1) zero-sync fastpath in materialize().
+    void set_active_rows(std::span<const std::int32_t> rows);
+    [[nodiscard]] bool has_unmapped(std::uint32_t layer) const noexcept;
+
+    // Execution hooks (called on compute stream inside QsaRun or segmented CUDA Graph):
     void prepare_write_pages(std::uint32_t layer, std::span<const QsaWriteWindow> windows,
                              CudaExecutionView cuda);
+    void prepare_write_pages_all_layers(std::span<const QsaWriteWindow> windows,
+                                        CudaExecutionView cuda);
+    void enqueue_completed_writebacks(std::span<const QsaWriteWindow> windows,
+                                      CudaExecutionView cuda);
+    void release_step_pins() noexcept { ++current_write_epoch_; }
+
     void materialize(std::uint32_t layer, const ops::QsaBlockSelection& selection,
                      const ops::QsaBatchView& batch, CudaExecutionView cuda);
     void materialize_ragged(std::uint32_t layer, const ops::QsaBlockSelection& selection,
@@ -84,11 +104,13 @@ public:
 
 private:
     struct HotSlot {
-        std::int64_t host_offset = -1;
-        std::uint32_t layer      = UINT32_MAX;
-        std::uint64_t pin_epoch  = 0;
-        bool dirty               = false;
-        bool ref_bit             = false;
+        std::int64_t host_offset       = -1;
+        std::uint32_t layer            = UINT32_MAX;
+        std::uint64_t pin_epoch        = 0;
+        std::uint64_t write_pin_epoch  = 0;
+        std::uint64_t d2h_inflight_gen = 0;
+        bool dirty                     = false;
+        bool ref_bit                   = false;
         std::vector<std::pair<std::int32_t, std::uint32_t>> refs;
     };
 
@@ -98,11 +120,22 @@ private:
         std::int64_t host_offset;
     };
 
-    static constexpr std::size_t kBounceBytes = 16ULL << 20;
+    static constexpr std::size_t kH2DRingSlots  = 4;
+    static constexpr std::size_t kH2DSlotBytes  = 8ULL << 20;  // 8 MiB x 4 = 32 MiB ring
+    static constexpr std::size_t kD2HRingSlots  = 2;
+    static constexpr std::size_t kD2HSlotBytes  = 16ULL << 20; // 16 MiB x 2 = 32 MiB ring
+    static constexpr std::size_t kSyncD2HBytes  = 16ULL << 20;
+
+    struct AsyncD2HSlot {
+        PinnedHostBuffer buffer;
+        std::optional<CudaCompletionEvent> done;
+        std::vector<PendingCopy> items;
+        std::uint64_t gen = 0;
+        bool active       = false;
+    };
 
     [[nodiscard]] static std::uint64_t make_key(std::uint32_t layer,
                                                 std::int64_t host_offset) noexcept {
-        // host_offset is 256B-aligned (bottom 8 bits are 0), layer < 16 fits in top 4 bits.
         return (static_cast<std::uint64_t>(layer) << 56) | static_cast<std::uint64_t>(host_offset);
     }
 
@@ -116,35 +149,66 @@ private:
                static_cast<std::size_t>(layer) * layer_stride_;
     }
 
+    [[nodiscard]] std::size_t resident_idx(std::uint32_t layer, std::int32_t row,
+                                           std::uint32_t page) const noexcept {
+        return (static_cast<std::size_t>(layer) * static_cast<std::size_t>(max_rows_) +
+                static_cast<std::size_t>(row)) *
+                   logical_pages_ +
+               page;
+    }
+
+    [[nodiscard]] bool is_table_resident(std::uint32_t layer, std::int32_t row,
+                                         std::uint32_t page) const noexcept {
+        return table_resident_[resident_idx(layer, row, page)] != 0;
+    }
+
+    void set_table_resident(std::uint32_t layer, std::int32_t row, std::uint32_t page,
+                            bool resident) noexcept;
+
     void detach_ref(HotSlot& slot, std::int32_t row, std::uint32_t logical_page);
     void attach_ref(HotSlot& slot, std::int32_t row, std::uint32_t logical_page);
+    void poll_async_d2h();
+    void complete_async_d2h_slot(AsyncD2HSlot& slot);
+    void drain_all_async_d2h();
+
     std::uint32_t acquire_slot(std::uint32_t active_layer, std::vector<PendingCopy>& dirty_d2h,
                                std::vector<std::vector<ops::QsaKvMemTablePatch>>& evict_patches);
     void flush_d2h_batch(std::span<const PendingCopy> items, CudaExecutionView cuda);
     void flush_h2d_batch(std::span<const PendingCopy> items, CudaExecutionView cuda);
     void apply_patches(std::uint32_t layer, std::span<const ops::QsaKvMemTablePatch> patches,
                        CudaExecutionView cuda);
+    void prepare_write_layers(std::uint32_t layer_begin, std::uint32_t layer_end,
+                              std::span<const QsaWriteWindow> windows, bool pin_all_layers,
+                              CudaExecutionView cuda);
     void materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectArgs& base_args,
                           CudaExecutionView cuda);
 
-    DeviceContext* device_                        = nullptr;
-    context::ExecutionTableStorage* kv_tables_    = nullptr;
-    std::uint32_t num_layers_                     = 0;
-    std::size_t layer_stride_                     = 0;
-    std::size_t record_bytes_                     = 0;
-    std::int32_t max_rows_                        = 0;
-    std::uint32_t logical_pages_                  = 0;
-    std::uint32_t bitmap_words_                   = 0;
-    std::uint32_t max_misses_                     = 0;
-    std::uint32_t num_slots_                      = 0;
-    std::uint32_t clock_hand_                     = 0;
-    std::uint64_t current_epoch_                  = 0;
-    std::size_t patch_ring_pos_                   = 0;
+    DeviceContext* device_                     = nullptr;
+    context::ExecutionTableStorage* kv_tables_ = nullptr;
+    std::uint32_t num_layers_                  = 0;
+    std::size_t layer_stride_                  = 0;
+    std::size_t record_bytes_                  = 0;
+    std::int32_t max_rows_                     = 0;
+    std::uint32_t logical_pages_               = 0;
+    std::uint32_t bitmap_words_                = 0;
+    std::uint32_t max_misses_                  = 0;
+    std::uint32_t num_slots_                   = 0;
+    std::uint32_t clock_hand_                  = 0;
+    std::uint64_t current_epoch_               = 0;
+    std::uint64_t current_write_epoch_         = 1;
+    std::size_t patch_ring_pos_                = 0;
+    std::size_t h2d_ring_pos_                  = 0;
+    std::uint64_t d2h_next_gen_                = 1;
+    cudaStream_t d2h_stream_                   = nullptr;
 
     DeviceBuffer hot_vram_;
     HostBuffer host_backing_;
-    PinnedHostBuffer bounce_h2d_;
+    std::array<PinnedHostBuffer, kH2DRingSlots> bounce_h2d_;
+    std::array<std::optional<CudaCompletionEvent>, kH2DRingSlots> h2d_slot_done_;
+    std::array<bool, kH2DRingSlots> h2d_slot_pending_{};
     PinnedHostBuffer bounce_d2h_;
+    std::array<AsyncD2HSlot, kD2HRingSlots> async_d2h_;
+    CudaCompletionEvent write_ready_event_;
     DeviceBuffer collect_dev_;
     PinnedHostBuffer collect_host_;
     DeviceBuffer patch_dev_;
@@ -153,8 +217,20 @@ private:
 
     // Canonical logical page table: [row * logical_pages_ + page] -> host_backing_ byte offset (-1 if unmapped)
     std::vector<std::int64_t> host_offsets_;
+    // Exact per-(layer, row, page) GPU-table residency bit & per-(layer, row) unmapped count.
+    std::vector<std::uint8_t> table_resident_;
+    std::vector<std::uint32_t> unmapped_count_;
+    std::vector<std::int32_t> active_rows_;
+
     std::vector<HotSlot> slots_;
     std::unordered_map<std::uint64_t, std::uint32_t> resident_map_;
+
+    // Reusable per-call scratch vectors (zero heap allocations on hot path).
+    std::vector<PendingCopy> scratch_dirty_d2h_;
+    std::vector<PendingCopy> scratch_fetch_h2d_;
+    std::vector<PendingCopy> scratch_async_d2h_;
+    std::vector<std::vector<ops::QsaKvMemTablePatch>> scratch_patches_;
+
     QsaKvMemStats stats_{};
 };
 

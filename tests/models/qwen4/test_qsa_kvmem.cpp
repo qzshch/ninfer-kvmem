@@ -174,10 +174,53 @@ void run_test(DeviceContext& device) {
         require(copied[i] == pattern_byte(0, 99, i), "COW on_host_copy must preserve dirty VRAM bytes");
     }
 
+    // 6. M2.1 Zero-sync fastpath + prepare_write_pages_all_layers + async D2H write-through test:
+    //    Map row 2 -> 1 page (page 17), write custom pattern (tag 77) across ALL 4 layers,
+    //    materialize row 2 -> MUST hit zero_sync_fastpaths (0 GPU syncs!), then enqueue async D2H,
+    //    force eviction, and verify host_backing_ received exact tag-77 bytes via async_writebacks!
+    const std::int64_t p17_off = static_cast<std::int64_t>(17 * rec_bytes);
+    kvmem.on_mapping_update(2, 0, {&p17_off, 1}, device.execution_view());
+    const std::array<std::int32_t, 1> active_r2{2};
+    kvmem.set_active_rows(active_r2);
+    const q4::QsaWriteWindow w_all{2, 0, 64}; // complete 64-token page!
+    kvmem.prepare_write_pages_all_layers({&w_all, 1}, device.execution_view());
+    device.synchronize();
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+        std::int64_t v_off = -1;
+        CUDA_CHECK(cudaMemcpy(&v_off,
+                              static_cast<const std::int64_t*>(cache.kv_tables().row(2, l).data),
+                              sizeof(v_off), cudaMemcpyDeviceToHost));
+        require(v_off >= 0, "prepare_write_pages_all_layers must map page 0 on every layer");
+        std::vector<std::uint8_t> tag77(layer_stride);
+        for (std::size_t i = 0; i < layer_stride; ++i) tag77[i] = pattern_byte(l, 77, i);
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(kvmem.hot_vram().data) + v_off,
+                                   tag77.data(), layer_stride, cudaMemcpyHostToDevice,
+                                   device.stream()));
+        device.synchronize();
+        const auto prev_zs = kvmem.stats().zero_sync_fastpaths;
+        kvmem.materialize(l, sel, batch, device.execution_view());
+        require(kvmem.stats().zero_sync_fastpaths == prev_zs + 1,
+                "fully resident active row must hit zero_sync_fastpaths");
+    }
+    kvmem.enqueue_completed_writebacks({&w_all, 1}, device.execution_view());
+    // Trigger drain via flush_host_range (or eviction) and check host_backing_ bytes!
+    kvmem.flush_host_range(p17_off, rec_bytes, device.execution_view());
+    device.synchronize();
+    require(kvmem.stats().async_writebacks >= kLayers,
+            "completed full page must write back via async d2h_stream_");
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+        const auto* dst = host_base + p17_off + l * layer_stride;
+        for (std::size_t i = 0; i < layer_stride; ++i) {
+            if (dst[i] != pattern_byte(l, 77, i)) throw std::runtime_error("async D2H mismatch l=" + std::to_string(l) + " i=" + std::to_string(i) + " got=" + std::to_string(dst[i]) + " exp=" + std::to_string(pattern_byte(l, 77, i)));
+        }
+    }
+
     std::cout << "PASS test_qsa_kvmem (misses=" << kvmem.stats().page_misses
               << ", fastpaths=" << kvmem.stats().zero_miss_fastpaths
+              << ", zero_sync=" << kvmem.stats().zero_sync_fastpaths
               << ", evictions=" << kvmem.stats().evictions
               << ", dirty_wb=" << kvmem.stats().dirty_writebacks
+              << ", async_wb=" << kvmem.stats().async_writebacks
               << ", partial_reloads=" << kvmem.stats().write_page_loads << ")\n";
 }
 } // namespace
