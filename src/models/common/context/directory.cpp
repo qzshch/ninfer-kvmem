@@ -490,7 +490,8 @@ runtime::ContextMetadataPlan ContextDirectory::metadata_plan(const ContextDirect
             costs.push_back(share(StateDirectory::object_metadata_bytes(state.parts.size()),
                                   state.parts.size()));
         }
-    for (const auto& history : spec.pools)
+    for (const auto& history : spec.pools) {
+        if (history.kvmem_backed && spec.ranks.front().kvmem_bytes) continue;
         for (const auto& part : history.parts) {
             if (part.rank != rank) continue;
             const auto copies = kv_parts ? kv_parts : history.parts.size();
@@ -499,6 +500,7 @@ runtime::ContextMetadataPlan ContextDirectory::metadata_plan(const ContextDirect
                                       HistoryDirectory::page_metadata_bytes(),
                                   copies));
         }
+    }
     const auto geometry = describe_context_pool(layouts);
     result.bytes_per_record.resize(geometry.classes.size());
     for (std::size_t i = 0; i < costs.size(); ++i)
