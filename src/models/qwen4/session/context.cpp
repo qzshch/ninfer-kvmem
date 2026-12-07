@@ -25,6 +25,28 @@ bool Session::checkpoint_state_on_device(CheckpointHandle h) const noexcept {
            impl_->directory.states().device_resident(image);
 }
 
+bool Session::checkpoint_has_device_data(CheckpointHandle h) const noexcept {
+    if (!impl_->checkpoints.valid(h)) return false;
+    const auto& snap = impl_->checkpoints.at(h).snapshot;
+    const auto image = snap.continuation().image;
+    if (impl_->directory.states().valid(image) &&
+        impl_->directory.states().device_resident(image))
+        return true;
+    for (std::uint32_t pool = 0; pool < impl_->directory.pool_count(); ++pool) {
+        if (pool >= snap.prefixes().size()) continue;
+        const auto& prefix = snap.prefix(pool);
+        const auto npages  = context::kv_pages_for_frontier(prefix.frontier());
+        if (!npages) continue;
+        const auto& histories = impl_->directory.pool(pool).histories();
+        const auto& pages     = impl_->directory.pool(pool).pages();
+        const auto tail       = histories.logical_page(prefix.history(), npages - 1);
+        if (pages.valid(tail) && pages.device_resident(tail)) return true;
+        const auto head = histories.logical_page(prefix.history(), 0);
+        if (pages.valid(head) && pages.device_resident(head)) return true;
+    }
+    return false;
+}
+
 std::optional<ContextDemand> Session::watermark_demand(const ContextAssessment& assessment,
                                                        std::uint32_t active_lanes) const {
     return impl_->directory.watermark_demand(assessment, active_lanes);

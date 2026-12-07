@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <iterator>
 #include <list>
 #include <map>
@@ -520,6 +522,7 @@ public:
                                     CacheRetentionPriority{.last_demand = used_at});
                 }
                 if (auto* owner = find_owner(choice.owner)) {
+                    ++owner->hits;
                     priority        = {.last_demand = used_at};
                     proven_frontier = choice.source.reused_tokens;
                     // Consuming a branch replaces its proof. A shallower independent
@@ -1205,6 +1208,67 @@ public:
         prune(session);
     }
 
+    [[nodiscard]] std::uint64_t evicted_checkpoints() const noexcept {
+        return index_.evicted_checkpoints();
+    }
+    [[nodiscard]] std::uint64_t evicted_tokens() const noexcept { return index_.evicted_tokens(); }
+    [[nodiscard]] std::uint64_t evicted_recomputed_tokens() const noexcept {
+        return index_.evicted_recomputed_tokens();
+    }
+    void record_evicted_recompute(const Session& session, const Base& base,
+                                  std::uint32_t prompt_tokens,
+                                  std::uint32_t reused_tokens) noexcept {
+        index_.record_evicted_recompute(session, base, prompt_tokens, reused_tokens);
+    }
+
+    void session_residency_snapshot(
+        const Session& session, const std::unordered_map<OwnerToken, std::int32_t>& active_lanes,
+        std::vector<RuntimeStats::CacheSessionResidency>& out, std::size_t limit = 16) const {
+        out.clear();
+        const auto now    = std::chrono::steady_clock::now();
+        const auto cutoff = now - std::chrono::minutes(10);
+        out.reserve(std::min(owners_.size(), limit));
+        struct Entry {
+            RuntimeStats::CacheSessionResidency row;
+            std::uint64_t sort_key = 0;
+        };
+        std::vector<Entry> rows;
+        rows.reserve(owners_.size());
+        for (const auto& owner : owners_) {
+            std::uint32_t frontier = owner.proven_frontier;
+            bool on_device         = false;
+            for (const auto& pt : owner.points) {
+                if (!session.valid_checkpoint(pt.handle)) continue;
+                const auto f = session.checkpoint_metadata(pt.handle).frontier;
+                if (f > frontier) frontier = f;
+                if constexpr (requires(const Session& s, Handle h) {
+                                  s.checkpoint_has_device_data(h);
+                              }) {
+                    if (!on_device && session.checkpoint_has_device_data(pt.handle))
+                        on_device = true;
+                }
+            }
+            const auto it          = active_lanes.find(owner.token);
+            const std::int32_t ln  = it != active_lanes.end() ? it->second : -1;
+            const std::uint8_t tier = ln >= 0 ? 2u : (on_device ? 1u : 0u);
+            std::uint32_t ev10     = 0;
+            for (const auto& t : owner.recent_evictions)
+                if (t >= cutoff) ++ev10;
+            const std::uint64_t approx =
+                (static_cast<std::uint64_t>(frontier) * 567296ULL) / 64ULL + (75ULL << 20);
+            const std::uint64_t key =
+                (ln >= 0 ? (1ULL << 62) : 0ULL) + (static_cast<std::uint64_t>(tier) << 56) +
+                owner.priority.last_demand * 100000ULL + owner.retained_at;
+            rows.push_back(
+                {{owner.token, frontier, approx, tier, ln, owner.hits, owner.evictions, ev10},
+                 key});
+        }
+        std::sort(rows.begin(), rows.end(),
+                  [](const Entry& a, const Entry& b) { return a.sort_key > b.sort_key; });
+        const std::size_t n = std::min(rows.size(), limit);
+        for (std::size_t i = 0; i < n; ++i) out.push_back(rows[i].row);
+    }
+
     // Opportunistically demote coldest Tier-1 non-reused Device checkpoints into
     // already-free Host space while GPU compute is in flight. Never touches Tier-2
     // reused or Tier-3 waiting checkpoints and never evicts Host entries.
@@ -1216,6 +1280,19 @@ public:
             if (!session.has_host_context() || session.has_context_operation() ||
                 !session.device_needs_proactive_demote())
                 return false;
+            const auto cat_rev = session.checkpoint_catalog_revision();
+            if (proactive_failed_catalog_rev_ == cat_rev &&
+                proactive_failed_epoch_ == request_epoch_) {
+                return false;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now < proactive_next_probe_) return false;
+            const auto mark_failed = [&]() noexcept {
+                proactive_failed_catalog_rev_ = cat_rev;
+                proactive_failed_epoch_       = request_epoch_;
+                proactive_next_probe_         = now + std::chrono::milliseconds(250);
+                return false;
+            };
             prune(session);
             constexpr std::size_t kMaxProbeHandles        = 16;
             constexpr std::size_t kMaxProactiveBatchBytes = 64ULL << 20;
@@ -1230,6 +1307,11 @@ public:
             coldest.reserve(kMaxProbeHandles + 1);
             const auto is_cold_eligible = [&](Handle h) {
                 if (!session.valid_checkpoint(h)) return false;
+                if constexpr (requires(const Session& s, Handle ch) {
+                                  s.checkpoint_has_device_data(ch);
+                              }) {
+                    if (!session.checkpoint_has_device_data(h)) return false;
+                }
                 const auto found = references_.find(h);
                 if (found == references_.end() || !found->second.waiting.empty()) return false;
                 for (const auto owner_id : found->second.owners) {
@@ -1263,12 +1345,12 @@ public:
                 if (sh.priority.at(request_epoch_).reused()) continue;
                 consider(sh.handle, sh.retained_at);
             }
-            if (coldest.empty()) return false;
+            if (coldest.empty()) return mark_failed();
             std::vector<Handle> allowed;
             allowed.reserve(coldest.size());
             for (const auto& e : coldest) allowed.push_back(e.handle);
             auto plans = session.plan_reclaim(allowed, {}, {});
-            if (plans.demotions.empty()) return false;
+            if (plans.demotions.empty()) return mark_failed();
             std::stable_sort(
                 plans.demotions.begin(), plans.demotions.end(),
                 [](const auto& a, const auto& b) { return a.host_bytes < b.host_bytes; });
@@ -1289,8 +1371,11 @@ public:
                 if (!session.can_place_host(session.demotion_host_requirements(combined))) break;
                 batch = std::move(combined);
             }
-            if (!batch) return false;
-            return session.start_demote(*batch, {}) == ContextStart::Started;
+            if (!batch) return mark_failed();
+            const bool started = session.start_demote(*batch, {}) == ContextStart::Started;
+            if (!started) return mark_failed();
+            proactive_failed_catalog_rev_ = UINT64_MAX;
+            return true;
         }
         return false;
     }
@@ -2032,6 +2117,9 @@ private:
         bool active                     = false;
         std::optional<SessionKey> session;
         std::vector<Point> points;
+        std::uint64_t hits      = 0;
+        std::uint64_t evictions = 0;
+        std::deque<std::chrono::steady_clock::time_point> recent_evictions;
     };
 
     struct Shared {
@@ -2120,9 +2208,21 @@ private:
         index_.erase(handle, reclaimed);
         const auto found = references_.find(handle);
         if (found == references_.end()) return;
+        const auto now = reclaimed ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
         for (auto token : found->second.owners) {
             auto& owner = *find_owner(token);
-            std::erase_if(owner.points, [&](const auto& point) { return point.handle == handle; });
+            const auto erased = std::erase_if(
+                owner.points, [&](const auto& point) { return point.handle == handle; });
+            if (reclaimed && erased > 0) {
+                owner.evictions += erased;
+                owner.recent_evictions.push_back(now);
+                while (owner.recent_evictions.size() > 64 ||
+                       (!owner.recent_evictions.empty() &&
+                        (now - owner.recent_evictions.front()) > std::chrono::minutes(10))) {
+                    owner.recent_evictions.pop_front();
+                }
+            }
         }
         for (auto id : found->second.shared) {
             shared_.erase(shared_lookup_.at(id));
@@ -2881,7 +2981,10 @@ private:
     std::uint64_t retention_clock_ = 0;
     std::uint64_t ordinal_         = 0;
     std::uint64_t decision_clock_  = 0;
-    std::uint64_t pruned_revision_ = 0;
-    bool references_dirty_         = false;
+    std::uint64_t pruned_revision_              = 0;
+    bool references_dirty_                      = false;
+    std::uint64_t proactive_failed_catalog_rev_ = UINT64_MAX;
+    std::uint64_t proactive_failed_epoch_       = UINT64_MAX;
+    std::chrono::steady_clock::time_point proactive_next_probe_{};
 };
 } // namespace ninfer::runtime

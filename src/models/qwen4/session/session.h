@@ -364,6 +364,7 @@ public:
     [[nodiscard]] std::uint64_t residency_revision() const noexcept;
     [[nodiscard]] bool has_host_context() const noexcept;
     [[nodiscard]] bool checkpoint_state_on_device(CheckpointHandle) const noexcept;
+    [[nodiscard]] bool checkpoint_has_device_data(CheckpointHandle) const noexcept;
     [[nodiscard]] std::optional<ContextDemand> watermark_demand(const ContextAssessment&,
                                                                 std::uint32_t active_lanes) const;
     [[nodiscard]] bool device_needs_proactive_demote() const noexcept;

@@ -130,11 +130,11 @@ struct PhysicalReclaim {
             }
             // Store proof includes owners outside the checkpoint catalog, active histories,
             // unfinished bindings, and source pins. They never become fictitious free bytes.
-            std::vector<bool> releasable;
+            std::vector<std::uint8_t> releasable(pages.capacity(), 0);
             for (const auto page : histories.released_pages(prefixes)) {
                 const auto index = pages.descriptor_index(page);
-                if (releasable.size() <= index) releasable.resize(std::size_t(index) + 1);
-                releasable[index] = true;
+                if (releasable.size() <= index) releasable.resize(std::size_t(index) + 1, 0);
+                releasable[index] = 1;
             }
 
             struct PageOwners {
@@ -142,7 +142,7 @@ struct PhysicalReclaim {
                 std::uint32_t holders = none, position = 0, last_owner = 0;
             };
 
-            std::vector<PageOwners> owners;
+            std::vector<PageOwners> owners(pages.capacity());
             std::vector<std::vector<std::uint32_t>> holder_sets;
             std::unordered_map<std::uint64_t, std::uint32_t> merged_sets;
             for (const auto& history : histories_by_id) {
