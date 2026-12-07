@@ -80,6 +80,7 @@ private:
     PinnedHostBuffer ingress_, egress_, sampling_, compute_aux_, context_counts_;
     PinnedHostBuffer host_context_;
     HostBuffer host_context_pageable_;
+    std::unique_ptr<context::NvmeColdTier> nvme_cold_;
 public:
     std::optional<vision::Storage> vision;
     MemoryArena workspace;

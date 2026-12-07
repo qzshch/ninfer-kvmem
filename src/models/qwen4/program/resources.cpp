@@ -31,18 +31,23 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
       compute_aux_(plan.pinned_aux_bytes()), context_counts_(plan.pinned_context_counts_bytes()),
       workspace(workspace_.span().subspan(0, plan.workspace.general_bytes)) {
     if (plan.host_context_bytes) {
-        const char* pageable_env = std::getenv("NINFER_HOST_CONTEXT_PAGEABLE");
-        const bool use_pageable  = !pageable_env || std::string_view(pageable_env) != "0";
         StartupPhaseScope phase(observer, StartupPhase::HostContextPin, StartupProgressUnit::Bytes,
                                 plan.host_context_bytes);
-        if (use_pageable) {
-            host_context_pageable_ = HostBuffer(plan.host_context_bytes, 4096);
-#ifdef __linux__
-            (void)madvise(host_context_pageable_.data(), host_context_pageable_.size(),
-                          MADV_HUGEPAGE);
-#endif
+        if (plan.nvme_cold.enabled()) {
+            nvme_cold_ = std::make_unique<context::NvmeColdTier>(
+                plan.nvme_cold.path, plan.host_context_bytes, plan.nvme_cold.threads);
         } else {
-            host_context_ = PinnedHostBuffer(plan.host_context_bytes);
+            const char* pageable_env = std::getenv("NINFER_HOST_CONTEXT_PAGEABLE");
+            const bool use_pageable  = !pageable_env || std::string_view(pageable_env) != "0";
+            if (use_pageable) {
+                host_context_pageable_ = HostBuffer(plan.host_context_bytes, 4096);
+#ifdef __linux__
+                (void)madvise(host_context_pageable_.data(), host_context_pageable_.size(),
+                              MADV_HUGEPAGE);
+#endif
+            } else {
+                host_context_ = PinnedHostBuffer(plan.host_context_bytes);
+            }
         }
         phase.complete(plan.host_context_bytes, plan.host_context_bytes);
     }
@@ -68,8 +73,8 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
     for (std::uint32_t i = 0; i < pool_count(); ++i) pools.push_back({i, &pool_tables(i)});
     const auto host_arena = host_context_pageable_.size() ? host_context_pageable_.span()
                                                           : host_context_.span();
-    context = std::make_unique<context::ContextStorage>(context_.span(), host_arena, pools,
-                                                        p.profile->local.rank, kvmem.get());
+    context = std::make_unique<context::ContextStorage>(
+        context_.span(), host_arena, pools, p.profile->local.rank, kvmem.get(), nvme_cold_.get());
     const auto mapping_elements = plan.pinned_context_bytes() / 2 / sizeof(std::int64_t);
     compute_actions             = std::make_unique<context::ContextMigration>(
         device, *context, device.execution_view(), mapping_elements);

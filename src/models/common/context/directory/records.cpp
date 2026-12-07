@@ -425,7 +425,11 @@ RecordDomains::RecordDomains(std::span<const ContextRankSpec> ranks,
                     std::find_if(layout.parts.begin(), layout.parts.end(),
                                  [&](const auto& item) { return item.rank == value->id.rank; });
                 if (part == layout.parts.end()) continue;
-                specs.push_back(part->record);
+                auto rec = part->record;
+                if (did.memory == ContextMemory::Host && ranks_[i].host_nvme_aligned) {
+                    rec.alignment = std::max<std::size_t>(rec.alignment, 4096u);
+                }
+                specs.push_back(rec);
                 value->classes.push_back({layout.id, {}});
             }
             value->pool = std::make_unique<ContextPool>(static_cast<std::uint32_t>(domains_.size()),

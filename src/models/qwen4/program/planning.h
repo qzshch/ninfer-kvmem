@@ -5,6 +5,7 @@
 #include "models/qwen4/state/state_image.h"
 #include "models/qwen4/state/kv_cache.h"
 #include "models/qwen4/state/qsa_kvmem.h"
+#include "models/common/context/nvme_tier.h"
 #include "models/qwen4/program/buffers.h"
 #include "models/qwen4/ple/prepare.h"
 #include "models/qwen4/ple/upload.h"
@@ -44,6 +45,7 @@ struct ExecutionPlan {
     std::uint32_t checkpoint_interval = 8192;
     bool graph_probe                  = false;
     QsaKvMemConfig kvmem{};
+    context::NvmeColdConfig nvme_cold{};
 
     [[nodiscard]] std::size_t device_bytes() const;
 

@@ -64,6 +64,7 @@ private:
         runtime::ContextTransferObservation observed;
         std::size_t begin = 0;
         std::size_t end   = 0;
+        std::shared_ptr<NvmeBatchHandle> nvme_handle;
     };
 
     void prepare(const ContextActions& actions);
@@ -86,6 +87,7 @@ private:
     std::vector<CudaEventTimer> timers_;
     std::vector<Segment> segments_;
     std::vector<runtime::ContextTransferObservation> observations_;
+    std::vector<std::shared_ptr<NvmeBatchHandle>> nvme_batches_;
     cudaStream_t submitted_stream_ = nullptr;
     bool occupied_                 = false;
     bool fenced_                   = false;

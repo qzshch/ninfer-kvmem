@@ -26,6 +26,7 @@ struct ContextRankSpec {
     std::size_t device_bytes                                 = 0;
     std::size_t host_bytes                                   = 0;
     std::size_t kvmem_bytes                                  = 0;
+    bool host_nvme_aligned                                   = false;
     friend bool operator==(ContextRankSpec, ContextRankSpec) = default;
 };
 

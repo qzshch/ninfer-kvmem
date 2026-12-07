@@ -90,6 +90,7 @@ add_library(ninfer_model_execution STATIC
   common/vocabulary.cpp
   common/vision/execution.cpp
   common/parallel_execution.cpp
+  common/context/nvme_tier.cpp
   common/context/storage.cpp
   common/context/transfer.cpp
   common/moe/execution.cpp

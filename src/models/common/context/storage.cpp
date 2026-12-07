@@ -1,6 +1,7 @@
 #include "models/common/context/storage.h"
 
 #include "core/platform.h"
+#include "core/buffer.h"
 #include "core/transfer.h"
 
 #include <algorithm>
@@ -172,9 +173,10 @@ void ExecutionTableStorage::publish(std::int32_t row_index, std::uint32_t logica
 
 ContextStorage::ContextStorage(MemorySpan device_arena, MemorySpan host_arena,
                                std::span<const ContextTableStorage> tables,
-                               std::uint32_t logical_rank, ContextKvMemHooks* kvmem)
+                               std::uint32_t logical_rank, ContextKvMemHooks* kvmem,
+                               NvmeColdTier* nvme)
     : logical_rank_(logical_rank), device_arena_(device_arena), host_arena_(host_arena),
-      tables_(tables.begin(), tables.end()), kvmem_(kvmem) {
+      tables_(tables.begin(), tables.end()), kvmem_(kvmem), nvme_(nvme) {
     validate_memory(device_arena_);
     validate_memory(host_arena_);
     if (device_arena_.device.type() != DeviceType::CUDA || device_arena_.bytes > INT64_MAX) {
@@ -320,8 +322,18 @@ void ContextStorage::validate(const ContextActions& actions, ConstMemorySpan sta
         std::visit(
             [&](const auto& value) {
                 using T = std::decay_t<decltype(value)>;
+                const auto check_host_or_dev = [&](ContextRange r) {
+                    if (nvme_ && r.memory == ContextMemory::Host) {
+                        if (r.offset < 0 ||
+                            static_cast<std::uint64_t>(r.offset) > nvme_->capacity_bytes() ||
+                            r.bytes > nvme_->capacity_bytes() - static_cast<std::uint64_t>(r.offset))
+                            throw std::out_of_range("NVMe Context record range exceeds capacity");
+                    } else {
+                        (void)range(r);
+                    }
+                };
                 if constexpr (std::is_same_v<T, RecordClear>) {
-                    (void)range(value.destination);
+                    check_host_or_dev(value.destination);
                 } else if constexpr (std::is_same_v<T, RecordCopy>) {
                     if (is_kvmem_copy(value)) {
                         const auto check_kv = [&](ContextRange r) {
@@ -331,14 +343,14 @@ void ContextStorage::validate(const ContextActions& actions, ConstMemorySpan sta
                                 (void)kvmem_->host_backing().subspan(
                                     static_cast<std::size_t>(r.offset), r.bytes);
                             } else {
-                                (void)range(r);
+                                check_host_or_dev(r);
                             }
                         };
                         check_kv(value.source);
                         check_kv(value.destination);
                     } else {
-                        (void)range(value.source);
-                        (void)range(value.destination);
+                        check_host_or_dev(value.source);
+                        check_host_or_dev(value.destination);
                     }
                     validate_copy(value.source, value.destination);
                 } else if constexpr (std::is_same_v<T, MappingUpdate>) {
@@ -379,8 +391,13 @@ std::size_t ContextStorage::execute(const ContextAction& action, MemorySpan stag
         [&](const auto& value) -> std::size_t {
             using T = std::decay_t<decltype(value)>;
             if constexpr (std::is_same_v<T, RecordClear>) {
+                if (value.destination.bytes == 0) return 0;
+                if (nvme_ && value.destination.memory == ContextMemory::Host) {
+                    nvme_->clear_sync(static_cast<std::uint64_t>(value.destination.offset),
+                                      value.destination.bytes);
+                    return 0;
+                }
                 const auto destination = range(value.destination);
-                if (destination.bytes == 0) return 0;
                 if (value.destination.memory == ContextMemory::Host) {
                     std::memset(destination.data, 0, destination.bytes);
                 } else {
@@ -399,20 +416,55 @@ std::size_t ContextStorage::execute(const ContextAction& action, MemorySpan stag
                                value.destination.memory == ContextMemory::Host) {
                         kvmem_->flush_host_range(value.source.offset, value.source.bytes,
                                                  execution);
-                        copy_bytes(range(value.destination),
-                                   kvmem_->host_backing().subspan(
-                                       static_cast<std::size_t>(value.source.offset),
-                                       value.source.bytes));
+                        const auto src = kvmem_->host_backing().subspan(
+                            static_cast<std::size_t>(value.source.offset), value.source.bytes);
+                        if (nvme_) {
+                            nvme_->write_sync(static_cast<std::uint64_t>(value.destination.offset),
+                                              src.data, src.bytes);
+                        } else {
+                            copy_bytes(range(value.destination), src);
+                        }
                     } else if (value.source.memory == ContextMemory::Host &&
                                value.destination.memory == ContextMemory::Device) {
                         kvmem_->invalidate_host_range(value.destination.offset,
                                                       value.destination.bytes, execution);
-                        copy_bytes(kvmem_->host_backing().subspan(
-                                       static_cast<std::size_t>(value.destination.offset),
-                                       value.destination.bytes),
-                                   range(value.source));
+                        auto dst = kvmem_->host_backing().subspan(
+                            static_cast<std::size_t>(value.destination.offset),
+                            value.destination.bytes);
+                        if (nvme_) {
+                            nvme_->read_sync(dst.data,
+                                             static_cast<std::uint64_t>(value.source.offset),
+                                             dst.bytes);
+                        } else {
+                            copy_bytes(dst, range(value.source));
+                        }
+                    } else if (nvme_) {
+                        nvme_->copy_sync(static_cast<std::uint64_t>(value.destination.offset),
+                                         static_cast<std::uint64_t>(value.source.offset),
+                                         value.source.bytes);
                     } else {
                         copy_bytes(range(value.destination), range(value.source));
+                    }
+                    return 0;
+                }
+                if (nvme_ && (value.source.memory == ContextMemory::Host ||
+                              value.destination.memory == ContextMemory::Host)) {
+                    if (value.source.memory == ContextMemory::Host &&
+                        value.destination.memory == ContextMemory::Host) {
+                        nvme_->copy_sync(static_cast<std::uint64_t>(value.destination.offset),
+                                         static_cast<std::uint64_t>(value.source.offset),
+                                         value.source.bytes);
+                    } else if (value.source.memory == ContextMemory::Host) {
+                        PinnedHostBuffer tmp(value.source.bytes);
+                        nvme_->read_sync(tmp.data(),
+                                         static_cast<std::uint64_t>(value.source.offset),
+                                         value.source.bytes);
+                        copy_bytes(range(value.destination), tmp.span(), execution);
+                    } else {
+                        PinnedHostBuffer tmp(value.source.bytes);
+                        copy_bytes(tmp.span(), range(value.source), execution);
+                        nvme_->write_sync(static_cast<std::uint64_t>(value.destination.offset),
+                                          tmp.data(), value.source.bytes);
                     }
                     return 0;
                 }

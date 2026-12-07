@@ -153,11 +153,48 @@ void ContextMigration::prepare(const ContextActions& actions) {
 
 void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView execution) {
     occupied_ = true;
+    nvme_batches_.clear();
+    NvmeColdTier* nvme      = storage_->nvme();
+    const bool allow_async  = nvme != nullptr && (execution.stream() != device_->stream());
     if (!storage_->uses_cuda(actions)) {
         submitted_stream_   = nullptr;
         fenced_             = false;
         std::size_t segment = 0;
-        auto started        = std::chrono::steady_clock::now();
+        if (nvme) {
+            std::vector<NvmeOp> ops;
+            for (std::size_t i = 0; i < actions.operations.size(); ++i) {
+                if (const auto* copy = std::get_if<RecordCopy>(&actions.operations[i])) {
+                    if (copy->source != copy->destination && copy->source.bytes) {
+                        ops.push_back({NvmeOp::Kind::CopyNvme,
+                                       static_cast<std::uint64_t>(copy->destination.offset),
+                                       static_cast<std::uint64_t>(copy->source.offset), nullptr,
+                                       copy->source.bytes});
+                    }
+                } else if (const auto* clr = std::get_if<RecordClear>(&actions.operations[i])) {
+                    if (clr->destination.bytes) {
+                        ops.push_back({NvmeOp::Kind::ClearNvme,
+                                       static_cast<std::uint64_t>(clr->destination.offset), 0,
+                                       nullptr, clr->destination.bytes});
+                    }
+                }
+                if (segment < segments_.size() && segments_[segment].end == i + 1) {
+                    auto h                          = nvme->submit_batch(std::move(ops));
+                    ops.clear();
+                    segments_[segment].nvme_handle  = h;
+                    nvme_batches_.push_back(h);
+                    if (!allow_async) h->wait();
+                    ++segment;
+                }
+            }
+            if (!ops.empty()) {
+                auto h = nvme->submit_batch(std::move(ops));
+                nvme_batches_.push_back(h);
+                if (!allow_async) h->wait();
+            }
+            fenced_ = true;
+            return;
+        }
+        auto started = std::chrono::steady_clock::now();
         for (std::size_t i = 0; i < actions.operations.size(); ++i) {
             if (segment < segments_.size() && segments_[segment].begin == i) {
                 started = std::chrono::steady_clock::now();
@@ -198,6 +235,7 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
     };
     struct BounceD2hItem {
         std::byte* host_dst       = nullptr;
+        std::uint64_t nvme_offset = 0;
         std::size_t bounce_offset = 0;
         std::size_t bytes         = 0;
     };
@@ -205,11 +243,24 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
     std::size_t bounce_fill = 0;
     std::array<bool, kBounceSlots> bounce_busy{};
     std::vector<BounceH2dItem> h2d_cur;
+    std::vector<NvmeOp> h2d_nvme_cur;
     std::vector<BounceD2hItem> d2h_cur;
     std::array<std::vector<BounceD2hItem>, kBounceSlots> d2h_inflight;
+    std::vector<NvmeOp> kvmem_nvme_ops;
     enum class BounceMode { Idle, H2D, D2H };
     BounceMode bounce_mode = BounceMode::Idle;
 
+    const auto flush_kvmem_nvme = [&](bool assign_segment) {
+        if (kvmem_nvme_ops.empty()) return;
+        auto h = nvme->submit_batch(std::move(kvmem_nvme_ops));
+        kvmem_nvme_ops.clear();
+        if (assign_segment && segment < segments_.size()) segments_[segment].nvme_handle = h;
+        nvme_batches_.push_back(h);
+        if (!allow_async) h->wait();
+    };
+    const auto wait_all_nvme = [&] {
+        for (auto& h : nvme_batches_) h->wait();
+    };
     const auto bounce_span = [&](std::size_t slot) {
         return bounce_.span().subspan(slot * kBounceSlotBytes, kBounceSlotBytes);
     };
@@ -218,8 +269,18 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
         bounce_done_[slot].synchronize();
         bounce_busy[slot] = false;
         const auto* base  = static_cast<const std::byte*>(bounce_span(slot).data);
-        for (const auto& item : d2h_inflight[slot]) {
-            std::memcpy(item.host_dst, base + item.bounce_offset, item.bytes);
+        if (nvme) {
+            std::vector<NvmeOp> wops;
+            wops.reserve(d2h_inflight[slot].size());
+            for (const auto& item : d2h_inflight[slot]) {
+                wops.push_back({NvmeOp::Kind::WriteFromHost, item.nvme_offset, 0,
+                                const_cast<std::byte*>(base + item.bounce_offset), item.bytes});
+            }
+            nvme->submit_batch(std::move(wops))->wait();
+        } else {
+            for (const auto& item : d2h_inflight[slot]) {
+                std::memcpy(item.host_dst, base + item.bounce_offset, item.bytes);
+            }
         }
         d2h_inflight[slot].clear();
     };
@@ -233,6 +294,10 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
     };
     const auto flush_h2d_slot = [&] {
         if (h2d_cur.empty()) return;
+        if (nvme && !h2d_nvme_cur.empty()) {
+            nvme->submit_batch(std::move(h2d_nvme_cur))->wait();
+            h2d_nvme_cur.clear();
+        }
         const auto slot_mem = bounce_span(bounce_slot);
         for (const auto& item : h2d_cur) {
             const auto src = slot_mem.subspan(item.bounce_offset, item.dst.bytes);
@@ -319,12 +384,70 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
                 if (!copies_.try_append(slot_dst, dev_src))
                     throw std::logic_error("Bounced D2H copy cannot fit an empty batch");
             }
-            d2h_cur.push_back({dst_bytes, bounce_fill, chunk});
+            d2h_cur.push_back({dst_bytes, 0, bounce_fill, chunk});
             bounce_fill += chunk;
             dst_bytes += chunk;
             src_bytes += chunk;
             remaining -= chunk;
             if (bounce_fill == kBounceSlotBytes) flush_d2h_slot();
+        }
+    };
+
+    const auto enqueue_bounced_h2d_nvme = [&](MemorySpan dst, std::uint64_t src_off,
+                                              std::size_t total) {
+        if (bounce_mode == BounceMode::D2H) drain_all_d2h();
+        if (bounce_mode != BounceMode::H2D) {
+            flush_copies();
+            bounce_mode = BounceMode::H2D;
+        }
+        auto* dst_bytes       = static_cast<std::byte*>(dst.data);
+        std::size_t remaining = total;
+        while (remaining) {
+            bounce_fill = (bounce_fill + 4095u) & ~std::size_t(4095u);
+            if (bounce_fill >= kBounceSlotBytes) flush_h2d_slot();
+            if (bounce_fill == 0) ensure_slot_free(bounce_slot);
+            const auto chunk = std::min(remaining, kBounceSlotBytes - bounce_fill);
+            auto* slot_ptr   = static_cast<std::byte*>(bounce_span(bounce_slot).data);
+            h2d_nvme_cur.push_back({NvmeOp::Kind::ReadToHost, src_off, 0, slot_ptr + bounce_fill,
+                                    chunk});
+            h2d_cur.push_back({MemorySpan{dst_bytes, chunk, dst.device}, bounce_fill});
+            bounce_fill += chunk;
+            src_off += chunk;
+            dst_bytes += chunk;
+            remaining -= chunk;
+            if (bounce_fill >= kBounceSlotBytes) flush_h2d_slot();
+        }
+    };
+    const auto enqueue_bounced_d2h_nvme = [&](std::uint64_t dst_off, ConstMemorySpan src,
+                                              std::size_t total) {
+        if (bounce_mode == BounceMode::H2D) {
+            flush_h2d_slot();
+            bounce_mode = BounceMode::Idle;
+        }
+        if (bounce_mode != BounceMode::D2H) {
+            flush_copies();
+            bounce_mode = BounceMode::D2H;
+        }
+        const auto* src_bytes = static_cast<const std::byte*>(src.data);
+        std::size_t remaining = total;
+        while (remaining) {
+            bounce_fill = (bounce_fill + 4095u) & ~std::size_t(4095u);
+            if (bounce_fill >= kBounceSlotBytes) flush_d2h_slot();
+            if (bounce_fill == 0) ensure_slot_free(bounce_slot);
+            const auto chunk    = std::min(remaining, kBounceSlotBytes - bounce_fill);
+            const auto slot_dst = bounce_span(bounce_slot).subspan(bounce_fill, chunk);
+            const ConstMemorySpan dev_src{src_bytes, chunk, src.device};
+            if (!copies_.try_append(slot_dst, dev_src)) {
+                flush_copies();
+                if (!copies_.try_append(slot_dst, dev_src))
+                    throw std::logic_error("Bounced NVMe D2H copy cannot fit an empty batch");
+            }
+            d2h_cur.push_back({nullptr, dst_off, bounce_fill, chunk});
+            bounce_fill += chunk;
+            dst_off += chunk;
+            src_bytes += chunk;
+            remaining -= chunk;
+            if (bounce_fill >= kBounceSlotBytes) flush_d2h_slot();
         }
     };
 
@@ -336,10 +459,76 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
         if (const auto* copy = std::get_if<RecordCopy>(&actions.operations[i])) {
             if (storage_->is_kvmem_copy(*copy)) {
                 flush_all();
+                if (nvme && (copy->source.memory == ContextMemory::Host ||
+                             copy->destination.memory == ContextMemory::Host)) {
+                    auto* kv = storage_->kvmem();
+                    if (copy->source.memory == ContextMemory::Device &&
+                        copy->destination.memory == ContextMemory::Host) {
+                        kv->flush_host_range(copy->source.offset, copy->source.bytes, execution);
+                        auto src_span = kv->host_backing().subspan(
+                            static_cast<std::size_t>(copy->source.offset), copy->source.bytes);
+                        kvmem_nvme_ops.push_back(
+                            {NvmeOp::Kind::WriteFromHost,
+                             static_cast<std::uint64_t>(copy->destination.offset), 0, src_span.data,
+                             src_span.bytes});
+                    } else if (copy->source.memory == ContextMemory::Host &&
+                               copy->destination.memory == ContextMemory::Device) {
+                        kv->invalidate_host_range(copy->destination.offset, copy->destination.bytes,
+                                                  execution);
+                        auto dst_span = kv->host_backing().subspan(
+                            static_cast<std::size_t>(copy->destination.offset),
+                            copy->destination.bytes);
+                        kvmem_nvme_ops.push_back(
+                            {NvmeOp::Kind::ReadToHost,
+                             static_cast<std::uint64_t>(copy->source.offset), 0, dst_span.data,
+                             dst_span.bytes});
+                    } else {
+                        kvmem_nvme_ops.push_back(
+                            {NvmeOp::Kind::CopyNvme,
+                             static_cast<std::uint64_t>(copy->destination.offset),
+                             static_cast<std::uint64_t>(copy->source.offset), nullptr,
+                             copy->source.bytes});
+                    }
+                    if (segment < segments_.size())
+                        ++segments_[segment].observed.work.copy_operations;
+                    if (segment < segments_.size() && segments_[segment].end == i + 1) {
+                        flush_kvmem_nvme(true);
+                        timers_[segment].record_stop();
+                        ++segment;
+                    }
+                    continue;
+                }
+                flush_kvmem_nvme(false);
+                if (!nvme_batches_.empty()) wait_all_nvme();
                 (void)storage_->execute(actions.operations[i], staging, execution);
                 if (segment < segments_.size())
                     ++segments_[segment].observed.work.copy_operations;
                 if (segment < segments_.size() && segments_[segment].end == i + 1) {
+                    timers_[segment].record_stop();
+                    ++segment;
+                }
+                continue;
+            }
+            flush_kvmem_nvme(false);
+            if (nvme && (copy->source.memory == ContextMemory::Host ||
+                         copy->destination.memory == ContextMemory::Host)) {
+                if (copy->source.memory == ContextMemory::Host &&
+                    copy->destination.memory == ContextMemory::Device) {
+                    enqueue_bounced_h2d_nvme(storage_->range(copy->destination),
+                                             static_cast<std::uint64_t>(copy->source.offset),
+                                             copy->source.bytes);
+                } else if (copy->source.memory == ContextMemory::Device &&
+                           copy->destination.memory == ContextMemory::Host) {
+                    enqueue_bounced_d2h_nvme(static_cast<std::uint64_t>(copy->destination.offset),
+                                             storage_->range(copy->source), copy->source.bytes);
+                } else {
+                    flush_all();
+                    nvme->copy_sync(static_cast<std::uint64_t>(copy->destination.offset),
+                                    static_cast<std::uint64_t>(copy->source.offset),
+                                    copy->source.bytes);
+                }
+                if (segment < segments_.size() && segments_[segment].end == i + 1) {
+                    flush_all();
                     timers_[segment].record_stop();
                     ++segment;
                 }
@@ -375,6 +564,7 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
             ++segment;
         }
     }
+    flush_kvmem_nvme(false);
     flush_all();
     completed_.record(execution.stream());
     fenced_ = true;
@@ -447,7 +637,13 @@ void ContextMigration::submit(const ContextActions& actions) {
 }
 
 bool ContextMigration::ready() const {
-    return !occupied_ || (fenced_ && (!submitted_stream_ || completed_.ready()));
+    if (!occupied_) return true;
+    if (!fenced_) return false;
+    if (submitted_stream_ && !completed_.ready()) return false;
+    for (const auto& h : nvme_batches_) {
+        if (h && !h->ready()) return false;
+    }
+    return true;
 }
 
 std::span<const runtime::ContextTransferObservation> ContextMigration::observations() {
@@ -456,7 +652,10 @@ std::span<const runtime::ContextTransferObservation> ContextMigration::observati
     observations_.clear();
     for (std::size_t i = 0; i < segments_.size(); ++i) {
         auto observed = segments_[i].observed;
-        if (submitted_stream_) {
+        if (segments_[i].nvme_handle) {
+            segments_[i].nvme_handle->wait();
+            observed.elapsed_ns = std::max<std::uint64_t>(1, segments_[i].nvme_handle->elapsed_ns());
+        } else if (submitted_stream_) {
             observed.elapsed_ns =
                 std::max<std::uint64_t>(1, std::llround(timers_[i].elapsed_ms() * 1.0e6));
         }
@@ -481,10 +680,20 @@ std::span<const runtime::ContextTransferObservation> ContextMigration::observati
 void ContextMigration::finish() {
     if (!occupied_ || !fenced_ || !ready())
         throw std::logic_error("cannot reuse an unfinished context action slot");
+    std::exception_ptr error;
+    for (auto& h : nvme_batches_) {
+        try {
+            if (h) h->wait();
+        } catch (...) {
+            if (!error) error = std::current_exception();
+        }
+    }
+    nvme_batches_.clear();
     occupied_ = false;
     fenced_   = false;
     segments_.clear();
     observations_.clear();
+    if (error) std::rethrow_exception(error);
 }
 
 void ContextMigration::drain() {
@@ -500,6 +709,14 @@ void ContextMigration::drain() {
                                          cudaGetErrorString(status));
         }
     } catch (...) { error = std::current_exception(); }
+    for (auto& h : nvme_batches_) {
+        try {
+            if (h) h->wait();
+        } catch (...) {
+            if (!error) error = std::current_exception();
+        }
+    }
+    nvme_batches_.clear();
     occupied_ = false;
     fenced_   = false;
     segments_.clear();

@@ -153,6 +153,9 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
             ? 0
             : context::host_context_capacity(o.context_cache.host_capacity_bytes,
                                              out.persistent.state.images.image_bytes);
+    out.nvme_cold = (!graph_probe && out.profile->local.size == 1 && out.host_context_bytes > 0)
+                        ? context::nvme_cold_config_from_env()
+                        : context::NvmeColdConfig{};
     out.pinned_io_bytes = out.persistent.buffers.host_region.bytes;
     if (out.persistent.buffers.speculative && handoff)
         out.pinned_ple_handoff_bytes =
@@ -233,10 +236,11 @@ std::size_t ExecutionPlan::pinned_context_counts_bytes() const {
 std::size_t ExecutionPlan::host_reservation_bytes() const {
     const auto expert =
         moe ? moe->description().bridge_pinned_bytes + moe->description().cpu_workspace_bytes : 0;
+    const std::size_t host_ram_context = nvme_cold.enabled() ? (64ULL << 20) : host_context_bytes;
     const std::size_t bounce_bytes =
         (host_context_bytes ? (2ULL * 2ULL * (16ULL << 20)) : 0ULL) +
         (kvmem.enabled ? (kvmem.host_kv_bytes + (96ULL << 20)) : 0ULL);
-    return host_context_bytes + bounce_bytes + pinned_draft_bytes + ple_prepare_bytes +
+    return host_ram_context + bounce_bytes + pinned_draft_bytes + ple_prepare_bytes +
            ple_upload.ordinary_host_bytes + ple_upload.pinned_host_bytes + pinned_io_bytes +
            pinned_output_bytes + pinned_sampling_bytes + pinned_ple_handoff_bytes +
            pinned_context_bytes() + pinned_aux_bytes() + pinned_context_counts_bytes() + expert +

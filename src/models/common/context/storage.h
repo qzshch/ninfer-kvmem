@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
 #include "models/common/context/contract.h"
+#include "models/common/context/nvme_tier.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -93,7 +94,7 @@ class ContextStorage {
 public:
     ContextStorage(MemorySpan device_arena, MemorySpan host_arena,
                    std::span<const ContextTableStorage> tables, std::uint32_t logical_rank = 0,
-                   ContextKvMemHooks* kvmem = nullptr);
+                   ContextKvMemHooks* kvmem = nullptr, NvmeColdTier* nvme = nullptr);
 
     [[nodiscard]] Device device() const noexcept { return device_arena_.device; }
 
@@ -101,9 +102,12 @@ public:
 
     [[nodiscard]] MemorySpan range(ContextRange range) const;
     [[nodiscard]] bool is_kvmem_copy(const RecordCopy& copy) const noexcept;
+    [[nodiscard]] ContextKvMemHooks* kvmem() const noexcept { return kvmem_; }
+    [[nodiscard]] NvmeColdTier* nvme() const noexcept { return nvme_; }
+    [[nodiscard]] bool host_nvme() const noexcept { return nvme_ != nullptr; }
     [[nodiscard]] const ExecutionTableStorage& tables(std::uint32_t pool_id) const;
     [[nodiscard]] bool host_pinned() const noexcept {
-        return !host_arena_.bytes || host_arena_.host_pinned;
+        return !nvme_ && (!host_arena_.bytes || host_arena_.host_pinned);
     }
     [[nodiscard]] std::size_t mapping_capacity_elements() const noexcept;
     [[nodiscard]] std::size_t copy_segment_capacity() const noexcept;
@@ -126,6 +130,7 @@ private:
     std::vector<ContextTableStorage> tables_;
     std::size_t mapping_capacity_ = 0;
     ContextKvMemHooks* kvmem_     = nullptr;
+    NvmeColdTier* nvme_           = nullptr;
 };
 
 } // namespace ninfer::models::context

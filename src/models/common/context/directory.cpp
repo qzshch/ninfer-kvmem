@@ -30,7 +30,10 @@ std::size_t pool_metadata_budget(const ContextDirectorySpec& spec) {
         for (const auto& layout : record_layouts(spec))
             for (const auto& part : layout.parts) {
                 if (part.rank != rank.rank) continue;
-                local_all.push_back(part.record);
+                auto host_rec = part.record;
+                if (rank.host_nvme_aligned)
+                    host_rec.alignment = std::max<std::size_t>(host_rec.alignment, 4096u);
+                local_all.push_back(host_rec);
                 if (rank.kvmem_bytes && layout.kvmem_backed)
                     local_kv.push_back(part.record);
                 else
@@ -448,7 +451,10 @@ std::size_t ContextDirectory::metadata_bytes(const ContextDirectorySpec& spec) {
         for (const auto& layout : record_layouts(spec))
             for (const auto& part : layout.parts) {
                 if (part.rank != rank.rank) continue;
-                local_all.push_back(part.record);
+                auto host_rec = part.record;
+                if (rank.host_nvme_aligned)
+                    host_rec.alignment = std::max<std::size_t>(host_rec.alignment, 4096u);
+                local_all.push_back(host_rec);
                 if (rank.kvmem_bytes && layout.kvmem_backed)
                     local_kv.push_back(part.record);
                 else

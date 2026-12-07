@@ -37,7 +37,7 @@ void RankProgramImpl::advance_context() {
         f.submitted = true;
         context_done.record(transfer.stream());
     }
-    if (!context_done.ready()) return;
+    if (!context_done.ready() || !resources.context_actions->ready()) return;
     ContextResult result;
     const auto observations = resources.context_actions->observations();
     result.transfers.assign(observations.begin(), observations.end());
