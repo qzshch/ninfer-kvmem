@@ -28,6 +28,7 @@ struct QsaKvMemStats {
     std::uint64_t materialize_calls   = 0;
     std::uint64_t zero_miss_fastpaths = 0;
     std::uint64_t zero_sync_fastpaths = 0;
+    std::uint64_t mapped_spin_waits   = 0;
     std::uint64_t page_misses         = 0;
     std::uint64_t evictions           = 0;
     std::uint64_t dirty_writebacks    = 0;
@@ -39,28 +40,27 @@ struct QsaKvMemStats {
 
 struct QsaKvMemConfig {
     bool enabled               = false;
-    std::size_t hot_vram_bytes = 2560ULL << 20; // 2.5 GiB unified single-layer hot KV VRAM pool
+    std::size_t hot_vram_bytes = 4608ULL << 20; // 4.5 GiB unified single-layer hot KV VRAM pool
     std::size_t host_kv_bytes  = 16ULL << 30;   // 16 GiB canonical pageable Host KV backing (4x512K)
 };
 
 [[nodiscard]] QsaKvMemConfig qsa_kvmem_config_from_env();
 
-// Unified per-layer dynamic KVMem manager for Qwen4 QSA (M2 / M2.1).
+// Unified per-layer dynamic KVMem manager for Qwen4 QSA (M2 / M2.1 / M2.2).
 // - Canonical 10-layer K/V records (514 KiB/page) live in pageable Host RAM (`host_backing_`).
 // - Hot single-layer K/V pages (51.4 KiB/layer) live in a unified VRAM pool (`hot_vram_`).
 // - Indexer Keys (40 KiB/page) stay 100% resident in VRAM (`QsaCache::indexer_tables()`).
-// - Keyed by (layer, host_offset) for automatic shared-prefix zero-duplication and COW safety.
 // - M2.1: O(1) zero-sync fastpath (`unmapped_count_ == 0`), 4-slot non-blocking H2D ring,
-//   background `d2h_stream_` write-through of completed pages, and segmented CUDA Graph support.
+//   background `d2h_stream_` write-through of completed pages, and 11-segment CUDA Graph.
+// - M2.2: Mapped pinned zero-copy GPU->CPU spin-poll (1 single decode kernel, 0 cudaMemsetAsync,
+//   0 cudaMemcpyAsync, 0 cudaEventSynchronize on miss_count == 0 and <= 4096 misses).
 class QsaKvMem final : public context::ContextKvMemHooks {
 public:
     QsaKvMem(DeviceContext& device, const QsaCacheLayout& layout, std::size_t hot_vram_bytes,
              std::size_t host_kv_bytes);
     ~QsaKvMem() override;
 
-    // Bind QsaCache's 10 per-layer GPU execution tables once QsaCache is constructed.
     void bind_tables(context::ExecutionTableStorage& kv_tables);
-    // Reset all GPU KV page tables to -1 (used after GraphInputs warmup/capture).
     void reset_tables();
 
     [[nodiscard]] MemorySpan hot_vram() noexcept { return hot_vram_.span(); }
@@ -120,11 +120,12 @@ private:
         std::int64_t host_offset;
     };
 
-    static constexpr std::size_t kH2DRingSlots  = 4;
-    static constexpr std::size_t kH2DSlotBytes  = 8ULL << 20;  // 8 MiB x 4 = 32 MiB ring
-    static constexpr std::size_t kD2HRingSlots  = 2;
-    static constexpr std::size_t kD2HSlotBytes  = 16ULL << 20; // 16 MiB x 2 = 32 MiB ring
-    static constexpr std::size_t kSyncD2HBytes  = 16ULL << 20;
+    static constexpr std::size_t kH2DRingSlots    = 4;
+    static constexpr std::size_t kH2DSlotBytes    = 8ULL << 20;  // 8 MiB x 4 = 32 MiB ring
+    static constexpr std::size_t kD2HRingSlots    = 2;
+    static constexpr std::size_t kD2HSlotBytes    = 16ULL << 20; // 16 MiB x 2 = 32 MiB ring
+    static constexpr std::size_t kSyncD2HBytes    = 16ULL << 20;
+    static constexpr std::uint32_t kMappedInlineN = 4096u;
 
     struct AsyncD2HSlot {
         PinnedHostBuffer buffer;
@@ -199,11 +200,27 @@ private:
     std::size_t patch_ring_pos_                = 0;
     std::size_t h2d_ring_pos_                  = 0;
     std::uint64_t d2h_next_gen_                = 1;
+    std::uint32_t collect_seq_                 = 0;
     cudaStream_t d2h_stream_                   = nullptr;
+
+    // M2.2 Mapped zero-copy collect readback buffer (cudaHostAllocMapped).
+    std::byte* mapped_host_     = nullptr;
+    std::byte* mapped_dev_      = nullptr;
+    std::size_t mapped_bmp_off_ = 256;
+    std::size_t mapped_mis_off_ = 0;
+
+    struct MappedH2DSlot {
+        std::byte* host_data     = nullptr;
+        std::byte* dev_data      = nullptr;
+        std::int64_t* host_offs  = nullptr;
+        std::int64_t* dev_offs   = nullptr;
+    };
 
     DeviceBuffer hot_vram_;
     HostBuffer host_backing_;
     std::array<PinnedHostBuffer, kH2DRingSlots> bounce_h2d_;
+    std::array<MappedH2DSlot, kH2DRingSlots> mapped_h2d_{};
+    bool use_mapped_h2d_ = false;
     std::array<std::optional<CudaCompletionEvent>, kH2DRingSlots> h2d_slot_done_;
     std::array<bool, kH2DRingSlots> h2d_slot_pending_{};
     PinnedHostBuffer bounce_d2h_;
@@ -215,9 +232,7 @@ private:
     PinnedHostBuffer patch_host_;
     CudaCompletionEvent readback_done_;
 
-    // Canonical logical page table: [row * logical_pages_ + page] -> host_backing_ byte offset (-1 if unmapped)
     std::vector<std::int64_t> host_offsets_;
-    // Exact per-(layer, row, page) GPU-table residency bit & per-(layer, row) unmapped count.
     std::vector<std::uint8_t> table_resident_;
     std::vector<std::uint32_t> unmapped_count_;
     std::vector<std::int32_t> active_rows_;
@@ -225,7 +240,6 @@ private:
     std::vector<HotSlot> slots_;
     std::unordered_map<std::uint64_t, std::uint32_t> resident_map_;
 
-    // Reusable per-call scratch vectors (zero heap allocations on hot path).
     std::vector<PendingCopy> scratch_dirty_d2h_;
     std::vector<PendingCopy> scratch_fetch_h2d_;
     std::vector<PendingCopy> scratch_async_d2h_;

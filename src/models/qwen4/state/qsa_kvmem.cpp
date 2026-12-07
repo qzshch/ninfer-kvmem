@@ -10,6 +10,10 @@
 #include <string>
 #include <string_view>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 #ifdef __linux__
 #include <sys/mman.h>
 #endif
@@ -24,6 +28,12 @@ std::size_t env_u64(const char* name, std::size_t fallback) {
     const unsigned long long parsed = std::strtoull(v, &end, 10);
     return (end && *end == '\0' && parsed > 0) ? static_cast<std::size_t>(parsed) : fallback;
 }
+
+inline void cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#endif
+}
 } // namespace
 
 QsaKvMemConfig qsa_kvmem_config_from_env() {
@@ -31,7 +41,7 @@ QsaKvMemConfig qsa_kvmem_config_from_env() {
     const char* en = std::getenv("NINFER_QSA_KVMEM");
     cfg.enabled    = en && std::string_view(en) != "0" && std::string_view(en) != "false";
     if (!cfg.enabled) return cfg;
-    cfg.hot_vram_bytes = env_u64("NINFER_QSA_KVMEM_HOT_MIB", 2560) << 20;
+    cfg.hot_vram_bytes = env_u64("NINFER_QSA_KVMEM_HOT_MIB", 4608) << 20;
     cfg.host_kv_bytes  = env_u64("NINFER_QSA_KVMEM_CAPACITY_GIB", 16) << 30;
     return cfg;
 }
@@ -63,10 +73,44 @@ QsaKvMem::QsaKvMem(DeviceContext& device, const QsaCacheLayout& layout, std::siz
 #ifdef __linux__
     (void)madvise(host_backing_.data(), host_backing_.size(), MADV_HUGEPAGE);
 #endif
-    for (std::size_t i = 0; i < kH2DRingSlots; ++i) {
-        bounce_h2d_[i]    = PinnedHostBuffer(kH2DSlotBytes);
-        h2d_slot_done_[i].emplace(device);
-        h2d_slot_pending_[i] = false;
+    {
+        CudaDeviceScope scope(device_->device());
+        const std::size_t max_per_wave = std::max<std::size_t>(1, kH2DSlotBytes / layer_stride_);
+        const std::size_t offs_bytes   = ((max_per_wave * sizeof(std::int64_t)) + 255u) & ~std::size_t(255u);
+        bool all_mapped                = true;
+        for (std::size_t i = 0; i < kH2DRingSlots; ++i) {
+            void* hptr = nullptr;
+            void* dptr = nullptr;
+            if (cudaHostAlloc(&hptr, kH2DSlotBytes + offs_bytes,
+                              cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostGetDevicePointer(&dptr, hptr, 0) == cudaSuccess) {
+                mapped_h2d_[i].host_data = static_cast<std::byte*>(hptr);
+                mapped_h2d_[i].dev_data  = static_cast<std::byte*>(dptr);
+                mapped_h2d_[i].host_offs =
+                    reinterpret_cast<std::int64_t*>(static_cast<std::byte*>(hptr) + kH2DSlotBytes);
+                mapped_h2d_[i].dev_offs =
+                    reinterpret_cast<std::int64_t*>(static_cast<std::byte*>(dptr) + kH2DSlotBytes);
+            } else {
+                if (hptr) (void)cudaFreeHost(hptr);
+                all_mapped = false;
+                break;
+            }
+        }
+        if (all_mapped) {
+            use_mapped_h2d_ = true;
+        } else {
+            for (std::size_t i = 0; i < kH2DRingSlots; ++i) {
+                if (mapped_h2d_[i].host_data) {
+                    (void)cudaFreeHost(mapped_h2d_[i].host_data);
+                    mapped_h2d_[i] = {};
+                }
+                bounce_h2d_[i] = PinnedHostBuffer(kH2DSlotBytes);
+            }
+        }
+        for (std::size_t i = 0; i < kH2DRingSlots; ++i) {
+            h2d_slot_done_[i].emplace(device);
+            h2d_slot_pending_[i] = false;
+        }
     }
     for (std::size_t i = 0; i < kD2HRingSlots; ++i) {
         async_d2h_[i].buffer = PinnedHostBuffer(kD2HSlotBytes);
@@ -78,10 +122,11 @@ QsaKvMem::QsaKvMem(DeviceContext& device, const QsaCacheLayout& layout, std::siz
         CUDA_CHECK(cudaStreamCreateWithFlags(&d2h_stream_, cudaStreamNonBlocking));
     }
 
-    // Layout of collect_dev_ / collect_host_:
-    //   [0]: uint32_t miss_count (4B, padded to 256B)
+    // Layout of collect_dev_:
+    //   [0]:   uint32_t miss_count (4B)
+    //   [4]:   uint32_t block_done_counter (4B)
     //   [256]: uint32_t used_bitmap[max_rows_ * bitmap_words_] (padded to 256B)
-    //   [...]: uint32_t miss_bitmap[max_rows_ * bitmap_words_] (padded to 256B, device-only)
+    //   [...]: uint32_t miss_bitmap[max_rows_ * bitmap_words_] (padded to 256B)
     //   [...]: uint32_t miss_entries[max_misses_]
     const auto align256 = [](std::size_t n) { return (n + 255u) & ~std::size_t(255u); };
     const std::size_t bmp_bytes =
@@ -90,6 +135,30 @@ QsaKvMem::QsaKvMem(DeviceContext& device, const QsaCacheLayout& layout, std::siz
         align256(static_cast<std::size_t>(max_misses_) * sizeof(std::uint32_t));
     collect_dev_  = DeviceBuffer(device.device(), 256 + 2 * bmp_bytes + miss_bytes);
     collect_host_ = PinnedHostBuffer(256 + bmp_bytes + miss_bytes);
+
+    // M2.2 Mapped zero-copy host buffer:
+    //   [0]:   uint32_t seq_done
+    //   [64]:  uint32_t miss_count
+    //   [256]: uint32_t mapped_used_bitmap[bmp_bytes]
+    //   [256 + bmp_bytes]: uint32_t mapped_inline_misses[kMappedInlineN]
+    mapped_bmp_off_ = 256;
+    mapped_mis_off_ = 256 + bmp_bytes;
+    const std::size_t mapped_bytes =
+        align256(mapped_mis_off_ + static_cast<std::size_t>(kMappedInlineN) * sizeof(std::uint32_t));
+    {
+        CudaDeviceScope scope(device_->device());
+        void* hptr = nullptr;
+        void* dptr = nullptr;
+        if (cudaHostAlloc(&hptr, mapped_bytes, cudaHostAllocMapped | cudaHostAllocPortable) ==
+                cudaSuccess &&
+            cudaHostGetDevicePointer(&dptr, hptr, 0) == cudaSuccess) {
+            std::memset(hptr, 0, mapped_bytes);
+            mapped_host_ = static_cast<std::byte*>(hptr);
+            mapped_dev_  = static_cast<std::byte*>(dptr);
+        } else if (hptr) {
+            (void)cudaFreeHost(hptr);
+        }
+    }
 
     const std::size_t max_patches =
         std::max<std::size_t>(4096, std::size_t(max_rows_) * logical_pages_ * 2);
@@ -124,6 +193,28 @@ QsaKvMem::~QsaKvMem() {
         } catch (...) {
         }
         d2h_stream_ = nullptr;
+    }
+    if (mapped_host_) {
+        try {
+            CudaDeviceScope scope(device_->device());
+            (void)cudaFreeHost(mapped_host_);
+        } catch (...) {
+        }
+        mapped_host_ = nullptr;
+        mapped_dev_  = nullptr;
+    }
+    if (use_mapped_h2d_) {
+        try {
+            CudaDeviceScope scope(device_->device());
+            for (auto& slot : mapped_h2d_) {
+                if (slot.host_data) {
+                    (void)cudaFreeHost(slot.host_data);
+                    slot = {};
+                }
+            }
+        } catch (...) {
+        }
+        use_mapped_h2d_ = false;
     }
 }
 
@@ -306,35 +397,41 @@ void QsaKvMem::flush_h2d_batch(std::span<const PendingCopy> items, CudaExecution
             h2d_slot_pending_[ring_idx] = false;
         }
         const std::size_t n = std::min(max_per_wave, items.size() - pos);
-        auto* base          = static_cast<std::byte*>(bounce_h2d_[ring_idx].data());
-        for (std::size_t i = 0; i < n; ++i) {
-            const auto& it = items[pos + i];
-            std::memcpy(base + i * layer_stride_, host_layer_ptr(it.host_offset, it.layer),
-                        layer_stride_);
-        }
-        for (std::size_t i = 0; i < n; ++i) {
-            const auto& it = items[pos + i];
-            copy_bytes_async(
-                hot_vram_.span().subspan(static_cast<std::size_t>(slot_byte_offset(it.slot_idx)),
-                                         layer_stride_),
-                bounce_h2d_[ring_idx].span().subspan(i * layer_stride_, layer_stride_), cuda);
+        if (use_mapped_h2d_) {
+            auto& slot = mapped_h2d_[ring_idx];
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto& it = items[pos + i];
+                std::memcpy(slot.host_data + i * layer_stride_,
+                            host_layer_ptr(it.host_offset, it.layer), layer_stride_);
+                slot.host_offs[i] = slot_byte_offset(it.slot_idx);
+            }
+            ops::qsa_kvmem_scatter_h2d(hot_vram_.data(), slot.dev_data, slot.dev_offs,
+                                       static_cast<std::uint32_t>(n), layer_stride_, cuda);
+        } else {
+            auto* base = static_cast<std::byte*>(bounce_h2d_[ring_idx].data());
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto& it = items[pos + i];
+                std::memcpy(base + i * layer_stride_, host_layer_ptr(it.host_offset, it.layer),
+                            layer_stride_);
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto& it = items[pos + i];
+                copy_bytes_async(
+                    hot_vram_.span().subspan(
+                        static_cast<std::size_t>(slot_byte_offset(it.slot_idx)), layer_stride_),
+                    bounce_h2d_[ring_idx].span().subspan(i * layer_stride_, layer_stride_), cuda);
+            }
         }
         h2d_slot_done_[ring_idx]->record(cuda.stream());
         h2d_slot_pending_[ring_idx] = true;
         stats_.h2d_bytes += n * layer_stride_;
         pos += n;
     }
-    // Non-blocking return! Stream ordering on cuda.stream() guarantees H2D completes before
-    // subsequent kernels read hot_vram_, and h2d_slot_done_ guards ring reuse.
 }
 
 std::uint32_t QsaKvMem::acquire_slot(
     std::uint32_t active_layer, std::vector<PendingCopy>& dirty_d2h,
     std::vector<std::vector<ops::QsaKvMemTablePatch>>& evict_patches) {
-    // CLOCK sweep over unified hot pool; never evicts:
-    //  - active_layer slots pinned in current_epoch_
-    //  - any layer's write pages pinned in current_write_epoch_
-    //  - slots currently being DMA'd on d2h_stream_ (drained only if entire pool is busy)
     bool polled = false;
     for (int pass = 0; pass < 2; ++pass) {
         std::uint32_t scanned     = 0;
@@ -344,7 +441,7 @@ std::uint32_t QsaKvMem::acquire_slot(
             clock_hand_             = (clock_hand_ + 1) % num_slots_;
             ++scanned;
             auto& slot = slots_[idx];
-            if (slot.host_offset < 0) return idx; // Free slot!
+            if (slot.host_offset < 0) return idx;
             if (slot.write_pin_epoch == current_write_epoch_) continue;
             if (slot.layer == active_layer && slot.pin_epoch == current_epoch_) continue;
             if (slot.d2h_inflight_gen != 0) {
@@ -358,7 +455,6 @@ std::uint32_t QsaKvMem::acquire_slot(
                 slot.ref_bit = false;
                 continue;
             }
-            // Evict this slot.
             if (slot.dirty) {
                 dirty_d2h.push_back({idx, slot.layer, slot.host_offset});
                 slot.dirty = false;
@@ -444,12 +540,27 @@ void QsaKvMem::flush_host_range(std::int64_t offset, std::size_t bytes,
     drain_all_async_d2h();
     const std::int64_t end = offset + static_cast<std::int64_t>(bytes);
     scratch_dirty_d2h_.clear();
-    for (std::uint32_t idx = 0; idx < num_slots_; ++idx) {
-        auto& s = slots_[idx];
-        if (s.host_offset >= 0 && s.dirty && s.host_offset < end &&
-            s.host_offset + static_cast<std::int64_t>(record_bytes_) > offset) {
-            scratch_dirty_d2h_.push_back({idx, s.layer, s.host_offset});
-            s.dirty = false;
+    if ((bytes % record_bytes_) == 0u && (bytes / record_bytes_) <= 256u) {
+        for (std::int64_t off = offset; off < end; off += static_cast<std::int64_t>(record_bytes_)) {
+            for (std::uint32_t l = 0; l < num_layers_; ++l) {
+                if (const auto it = resident_map_.find(make_key(l, off));
+                    it != resident_map_.end()) {
+                    auto& s = slots_[it->second];
+                    if (s.dirty) {
+                        scratch_dirty_d2h_.push_back({it->second, l, off});
+                        s.dirty = false;
+                    }
+                }
+            }
+        }
+    } else {
+        for (std::uint32_t idx = 0; idx < num_slots_; ++idx) {
+            auto& s = slots_[idx];
+            if (s.host_offset >= 0 && s.dirty && s.host_offset < end &&
+                s.host_offset + static_cast<std::int64_t>(record_bytes_) > offset) {
+                scratch_dirty_d2h_.push_back({idx, s.layer, s.host_offset});
+                s.dirty = false;
+            }
         }
     }
     if (!scratch_dirty_d2h_.empty()) flush_d2h_batch(scratch_dirty_d2h_, execution);
@@ -461,21 +572,36 @@ void QsaKvMem::invalidate_host_range(std::int64_t offset, std::size_t bytes,
     drain_all_async_d2h();
     const std::int64_t end = offset + static_cast<std::int64_t>(bytes);
     for (auto& vp : scratch_patches_) vp.clear();
-    for (std::uint32_t idx = 0; idx < num_slots_; ++idx) {
+    const auto evict_slot = [&](std::uint32_t idx) {
         auto& s = slots_[idx];
-        if (s.host_offset >= 0 && s.host_offset < end &&
-            s.host_offset + static_cast<std::int64_t>(record_bytes_) > offset) {
-            for (const auto& [r, p] : s.refs) {
-                set_table_resident(s.layer, r, p, false);
-                scratch_patches_[s.layer].push_back({r, p, -1});
+        for (const auto& [r, p] : s.refs) {
+            set_table_resident(s.layer, r, p, false);
+            scratch_patches_[s.layer].push_back({r, p, -1});
+        }
+        s.refs.clear();
+        resident_map_.erase(make_key(s.layer, s.host_offset));
+        s.host_offset      = -1;
+        s.layer            = UINT32_MAX;
+        s.dirty            = false;
+        s.ref_bit          = false;
+        s.d2h_inflight_gen = 0;
+    };
+    if ((bytes % record_bytes_) == 0u && (bytes / record_bytes_) <= 256u) {
+        for (std::int64_t off = offset; off < end; off += static_cast<std::int64_t>(record_bytes_)) {
+            for (std::uint32_t l = 0; l < num_layers_; ++l) {
+                if (const auto it = resident_map_.find(make_key(l, off));
+                    it != resident_map_.end()) {
+                    evict_slot(it->second);
+                }
             }
-            s.refs.clear();
-            resident_map_.erase(make_key(s.layer, s.host_offset));
-            s.host_offset      = -1;
-            s.layer            = UINT32_MAX;
-            s.dirty            = false;
-            s.ref_bit          = false;
-            s.d2h_inflight_gen = 0;
+        }
+    } else {
+        for (std::uint32_t idx = 0; idx < num_slots_; ++idx) {
+            auto& s = slots_[idx];
+            if (s.host_offset >= 0 && s.host_offset < end &&
+                s.host_offset + static_cast<std::int64_t>(record_bytes_) > offset) {
+                evict_slot(idx);
+            }
         }
     }
     for (std::uint32_t l = 0; l < num_layers_; ++l) {
@@ -503,7 +629,6 @@ void QsaKvMem::prepare_write_layers(std::uint32_t layer_begin, std::uint32_t lay
     scratch_fetch_h2d_.clear();
     for (auto& vp : scratch_patches_) vp.clear();
 
-    // First pass: pin any already-resident write pages so we never evict a sibling write page!
     for (std::uint32_t layer = layer_begin; layer < layer_end; ++layer) {
         for (const auto& w : windows) {
             if (w.table_row < 0 || w.table_row >= max_rows_ || w.pos_end <= w.pos_begin) continue;
@@ -526,7 +651,6 @@ void QsaKvMem::prepare_write_layers(std::uint32_t layer_begin, std::uint32_t lay
         }
     }
 
-    // Second pass: allocate slots for missing write pages (loading partial pages if pos_begin%64 != 0).
     for (std::uint32_t layer = layer_begin; layer < layer_end; ++layer) {
         for (const auto& w : windows) {
             if (w.table_row < 0 || w.table_row >= max_rows_ || w.pos_end <= w.pos_begin) continue;
@@ -555,7 +679,7 @@ void QsaKvMem::prepare_write_layers(std::uint32_t layer_begin, std::uint32_t lay
                 }
                 const std::uint32_t slot_idx =
                     acquire_slot(layer, scratch_dirty_d2h_, scratch_patches_);
-                auto& slot     = slots_[slot_idx];
+                auto& slot       = slots_[slot_idx];
                 slot.host_offset = host_off;
                 slot.layer       = layer;
                 slot.pin_epoch   = current_epoch_;
@@ -566,7 +690,6 @@ void QsaKvMem::prepare_write_layers(std::uint32_t layer_begin, std::uint32_t lay
                 set_table_resident(layer, w.table_row, p, true);
                 resident_map_.emplace(key, slot_idx);
                 scratch_patches_[layer].push_back({w.table_row, p, slot_byte_offset(slot_idx)});
-                // Partial page continuation: preserve existing columns [0 .. pos_begin%64 - 1] from Host.
                 if (p == p_first && (w.pos_begin % 64u) != 0u) {
                     scratch_fetch_h2d_.push_back({slot_idx, layer, host_off});
                     ++stats_.write_page_loads;
@@ -605,7 +728,6 @@ void QsaKvMem::enqueue_completed_writebacks(std::span<const QsaWriteWindow> wind
             const std::uint32_t p_first = w.pos_begin / 64u;
             const std::uint32_t p_last  = (w.pos_end - 1u) / 64u;
             for (std::uint32_t p = p_first; p <= p_last; ++p) {
-                // Only write-through COMPLETE 64-token pages (immutable from now on!).
                 if ((p + 1u) * 64u > w.pos_end) continue;
                 const std::int64_t host_off =
                     host_offsets_[static_cast<std::size_t>(w.table_row) * logical_pages_ + p];
@@ -614,7 +736,7 @@ void QsaKvMem::enqueue_completed_writebacks(std::span<const QsaWriteWindow> wind
                 if (it == resident_map_.end()) continue;
                 auto& s = slots_[it->second];
                 if (!s.dirty || s.d2h_inflight_gen != 0) continue;
-                s.d2h_inflight_gen = UINT64_MAX; // Mark queued for dedup
+                s.d2h_inflight_gen = UINT64_MAX;
                 scratch_async_d2h_.push_back({it->second, l, host_off});
             }
         }
@@ -634,7 +756,7 @@ void QsaKvMem::enqueue_completed_writebacks(std::span<const QsaWriteWindow> wind
             write_ready_event_.wait(d2h_stream_);
             event_recorded = true;
         }
-        const std::size_t n = std::min(max_per_slot, scratch_async_d2h_.size() - pos);
+        const std::size_t n     = std::min(max_per_slot, scratch_async_d2h_.size() - pos);
         const std::uint64_t gen = d2h_next_gen_++;
         rs.items.clear();
         rs.items.reserve(n);
@@ -642,9 +764,10 @@ void QsaKvMem::enqueue_completed_writebacks(std::span<const QsaWriteWindow> wind
         auto* src_base = static_cast<const std::byte*>(hot_vram_.data());
         for (std::size_t i = 0; i < n; ++i) {
             const auto& it = scratch_async_d2h_[pos + i];
-            CUDA_CHECK(cudaMemcpyAsync(dst_base + i * layer_stride_,
-                                       src_base + static_cast<std::size_t>(slot_byte_offset(it.slot_idx)),
-                                       layer_stride_, cudaMemcpyDeviceToHost, d2h_stream_));
+            CUDA_CHECK(cudaMemcpyAsync(
+                dst_base + i * layer_stride_,
+                src_base + static_cast<std::size_t>(slot_byte_offset(it.slot_idx)), layer_stride_,
+                cudaMemcpyDeviceToHost, d2h_stream_));
             slots_[it.slot_idx].d2h_inflight_gen = gen;
             rs.items.push_back(it);
         }
@@ -653,7 +776,6 @@ void QsaKvMem::enqueue_completed_writebacks(std::span<const QsaWriteWindow> wind
         rs.active = true;
         pos += n;
     }
-    // Any remaining pages (if both async D2H ring slots are busy) simply stay dirty=true for next step.
     for (; pos < scratch_async_d2h_.size(); ++pos) {
         slots_[scratch_async_d2h_[pos].slot_idx].d2h_inflight_gen = 0;
     }
@@ -704,63 +826,133 @@ void QsaKvMem::materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectA
                                 CudaExecutionView cuda) {
     ++stats_.materialize_calls;
     poll_async_d2h();
+    const std::int32_t total_cols = base_args.tokens * base_args.batch;
+    if (total_cols <= 0) {
+        ++stats_.zero_miss_fastpaths;
+        return;
+    }
+
     const auto align256 = [](std::size_t n) { return (n + 255u) & ~std::size_t(255u); };
     const std::size_t bmp_bytes =
         align256(static_cast<std::size_t>(max_rows_) * bitmap_words_ * sizeof(std::uint32_t));
     auto* dev_base = static_cast<std::byte*>(collect_dev_.data());
     auto* hst_base = static_cast<std::byte*>(collect_host_.data());
 
-    // Zero miss_count + used_bitmap + miss_bitmap on device in one small memset (~6 KiB).
-    CUDA_CHECK(cudaMemsetAsync(dev_base, 0, 256 + 2 * bmp_bytes, cuda.stream()));
-
     auto& mat                     = kv_tables_->matrix(layer);
     ops::QsaKvMemCollectArgs args = base_args;
-    args.page_offsets  = static_cast<const std::int64_t*>(mat.data);
-    args.max_rows      = max_rows_;
-    args.logical_pages = static_cast<std::int32_t>(logical_pages_);
-    args.table_stride  = mat.nb[1] / static_cast<std::int64_t>(sizeof(std::int64_t));
-    args.miss_count    = reinterpret_cast<std::uint32_t*>(dev_base);
-    args.used_bitmap   = reinterpret_cast<std::uint32_t*>(dev_base + 256);
-    args.miss_bitmap   = reinterpret_cast<std::uint32_t*>(dev_base + 256 + bmp_bytes);
-    args.miss_entries  = reinterpret_cast<std::uint32_t*>(dev_base + 256 + 2 * bmp_bytes);
-    args.max_misses    = max_misses_;
+    args.page_offsets             = static_cast<const std::int64_t*>(mat.data);
+    args.max_rows                 = max_rows_;
+    args.logical_pages            = static_cast<std::int32_t>(logical_pages_);
+    args.table_stride             = mat.nb[1] / static_cast<std::int64_t>(sizeof(std::int64_t));
+    args.miss_count               = reinterpret_cast<std::uint32_t*>(dev_base);
+    args.block_done_counter       = reinterpret_cast<std::uint32_t*>(dev_base + 4);
+    args.used_bitmap              = reinterpret_cast<std::uint32_t*>(dev_base + 256);
+    args.miss_bitmap              = reinterpret_cast<std::uint32_t*>(dev_base + 256 + bmp_bytes);
+    args.miss_entries             = reinterpret_cast<std::uint32_t*>(dev_base + 256 + 2 * bmp_bytes);
+    args.max_misses               = max_misses_;
 
-    ops::qsa_kvmem_collect_missing(args, cuda);
+    std::uint32_t miss_count      = 0;
+    const std::uint32_t* used_bmp = nullptr;
+    const std::uint32_t* misses   = nullptr;
 
-    // Fetch miss_count + used_bitmap + up to 4096 miss entries (16 KiB) in ONE single round-trip!
-    const std::uint32_t inline_n = std::min<std::uint32_t>(max_misses_, 4096u);
-    copy_bytes_async(collect_host_.span().subspan(0, 256 + bmp_bytes),
-                     collect_dev_.span().subspan(0, 256 + bmp_bytes), cuda);
-    copy_bytes_async(
-        collect_host_.span().subspan(256 + bmp_bytes, inline_n * sizeof(std::uint32_t)),
-        collect_dev_.span().subspan(256 + 2 * bmp_bytes, inline_n * sizeof(std::uint32_t)), cuda);
-    readback_done_.record(cuda.stream());
-    readback_done_.synchronize();
+    if (mapped_host_ != nullptr) {
+        // M2.2 Zero-copy mapped pinned fastpath!
+        ++collect_seq_;
+        if (collect_seq_ == 0u) collect_seq_ = 1u;
+        const std::uint32_t expected = collect_seq_;
 
-    const std::uint32_t miss_count = *reinterpret_cast<const std::uint32_t*>(hst_base);
-    if (miss_count == 0) {
-        ++stats_.zero_miss_fastpaths;
-        return;
-    }
-    if (miss_count > max_misses_) {
-        throw std::runtime_error("QsaKvMem: miss_count exceeded max_misses capacity");
-    }
-    if (miss_count > inline_n) {
-        const std::size_t rem_bytes = (miss_count - inline_n) * sizeof(std::uint32_t);
+        args.mapped_seq_done      = reinterpret_cast<std::uint32_t*>(mapped_dev_);
+        args.mapped_miss_count    = reinterpret_cast<std::uint32_t*>(mapped_dev_ + 64);
+        args.mapped_used_bitmap   = reinterpret_cast<std::uint32_t*>(mapped_dev_ + mapped_bmp_off_);
+        args.mapped_inline_misses = reinterpret_cast<std::uint32_t*>(mapped_dev_ + mapped_mis_off_);
+        args.mapped_inline_cap    = kMappedInlineN;
+        args.expected_seq         = expected;
+
+        // Decode (total_cols <= 32) clears bitmaps & miss_count in-kernel -> 0 cudaMemsetAsync!
+        if (total_cols > 32) {
+            CUDA_CHECK(cudaMemsetAsync(dev_base, 0, 256 + 2 * bmp_bytes, cuda.stream()));
+        }
+        ops::qsa_kvmem_collect_missing(args, cuda);
+
+        // Spin-poll mapped host seq_done (0 cudaMemcpyAsync, 0 cudaEventSynchronize!).
+        auto* host_seq = reinterpret_cast<std::uint32_t*>(mapped_host_);
+        std::uint64_t spins = 0;
+        while (__atomic_load_n(host_seq, __ATOMIC_ACQUIRE) != expected) {
+            cpu_relax();
+            if ((++spins & 0x1FFFFFu) == 0u) {
+                CudaDeviceScope scope(cuda.device());
+                const cudaError_t q = cudaStreamQuery(cuda.stream());
+                if (q == cudaSuccess) {
+                    if (__atomic_load_n(host_seq, __ATOMIC_ACQUIRE) == expected) break;
+                    throw std::runtime_error("QsaKvMem: mapped collect completed without seq update");
+                }
+                if (q != cudaErrorNotReady) {
+                    throw std::runtime_error(std::string("QsaKvMem: stream error during collect: ") +
+                                             cudaGetErrorString(q));
+                }
+            }
+        }
+        ++stats_.mapped_spin_waits;
+        miss_count = __atomic_load_n(reinterpret_cast<const std::uint32_t*>(mapped_host_ + 64),
+                                     __ATOMIC_RELAXED);
+        if (miss_count == 0) {
+            ++stats_.zero_miss_fastpaths;
+            return;
+        }
+        if (miss_count > max_misses_) {
+            throw std::runtime_error("QsaKvMem: miss_count exceeded max_misses capacity");
+        }
+        used_bmp = reinterpret_cast<const std::uint32_t*>(mapped_host_ + mapped_bmp_off_);
+        if (miss_count <= kMappedInlineN) {
+            misses = reinterpret_cast<const std::uint32_t*>(mapped_host_ + mapped_mis_off_);
+        } else {
+            // Rare huge cold prefill > 4096 misses: copy full miss_entries from device.
+            const std::size_t total_bytes = miss_count * sizeof(std::uint32_t);
+            copy_bytes_async(collect_host_.span().subspan(256 + bmp_bytes, total_bytes),
+                             collect_dev_.span().subspan(256 + 2 * bmp_bytes, total_bytes), cuda);
+            readback_done_.record(cuda.stream());
+            readback_done_.synchronize();
+            misses = reinterpret_cast<const std::uint32_t*>(hst_base + 256 + bmp_bytes);
+        }
+    } else {
+        // Legacy fallback if cudaHostAllocMapped unavailable.
+        CUDA_CHECK(cudaMemsetAsync(dev_base, 0, 256 + 2 * bmp_bytes, cuda.stream()));
+        ops::qsa_kvmem_collect_missing(args, cuda);
+        const std::uint32_t inline_n = std::min<std::uint32_t>(max_misses_, kMappedInlineN);
+        copy_bytes_async(collect_host_.span().subspan(0, 256 + bmp_bytes),
+                         collect_dev_.span().subspan(0, 256 + bmp_bytes), cuda);
         copy_bytes_async(
-            collect_host_.span().subspan(256 + bmp_bytes + inline_n * sizeof(std::uint32_t),
-                                         rem_bytes),
-            collect_dev_.span().subspan(256 + 2 * bmp_bytes + inline_n * sizeof(std::uint32_t),
-                                        rem_bytes),
+            collect_host_.span().subspan(256 + bmp_bytes, inline_n * sizeof(std::uint32_t)),
+            collect_dev_.span().subspan(256 + 2 * bmp_bytes, inline_n * sizeof(std::uint32_t)),
             cuda);
         readback_done_.record(cuda.stream());
         readback_done_.synchronize();
+        miss_count = *reinterpret_cast<const std::uint32_t*>(hst_base);
+        if (miss_count == 0) {
+            ++stats_.zero_miss_fastpaths;
+            return;
+        }
+        if (miss_count > max_misses_) {
+            throw std::runtime_error("QsaKvMem: miss_count exceeded max_misses capacity");
+        }
+        if (miss_count > inline_n) {
+            const std::size_t rem_bytes = (miss_count - inline_n) * sizeof(std::uint32_t);
+            copy_bytes_async(
+                collect_host_.span().subspan(256 + bmp_bytes + inline_n * sizeof(std::uint32_t),
+                                             rem_bytes),
+                collect_dev_.span().subspan(256 + 2 * bmp_bytes + inline_n * sizeof(std::uint32_t),
+                                            rem_bytes),
+                cuda);
+            readback_done_.record(cuda.stream());
+            readback_done_.synchronize();
+        }
+        used_bmp = reinterpret_cast<const std::uint32_t*>(hst_base + 256);
+        misses   = reinterpret_cast<const std::uint32_t*>(hst_base + 256 + bmp_bytes);
     }
 
     // 1) Pin EVERY used page (hits + write pages) to current_epoch_ so eviction NEVER drops a
     //    page required by the upcoming qsa_sparse_gqa launch.
     ++current_epoch_;
-    const auto* used_bmp = reinterpret_cast<const std::uint32_t*>(hst_base + 256);
     for (std::int32_t r = 0; r < max_rows_; ++r) {
         const auto* row_bmp = used_bmp + static_cast<std::size_t>(r) * bitmap_words_;
         for (std::uint32_t w = 0; w < bitmap_words_; ++w) {
@@ -784,7 +976,6 @@ void QsaKvMem::materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectA
     }
 
     // 2) Allocate hot slots for every missing (row, logical_page), deduplicating shared prefixes!
-    const auto* misses = reinterpret_cast<const std::uint32_t*>(hst_base + 256 + bmp_bytes);
     scratch_dirty_d2h_.clear();
     scratch_fetch_h2d_.clear();
     for (auto& vp : scratch_patches_) vp.clear();
@@ -800,7 +991,6 @@ void QsaKvMem::materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectA
         }
         const auto key = make_key(layer, host_off);
         if (const auto it = resident_map_.find(key); it != resident_map_.end()) {
-            // Already fetched by another row sharing this prefix in the same step!
             auto& slot     = slots_[it->second];
             slot.pin_epoch = current_epoch_;
             slot.ref_bit   = true;

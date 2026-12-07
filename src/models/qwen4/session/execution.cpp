@@ -128,6 +128,17 @@ Session::start_prefill(std::span<const SequenceHandle> members,
             if (members.size() == 1)
                 forward.prefetch = prefetch(p, s, end, s.request->summary.prompt_tokens);
         }
+        if (p.kvmem_prefill_affinity && !members.empty()) {
+            const auto primary_seq = members.front();
+            const bool finished =
+                ends.front() >= p.sequence(primary_seq).request->summary.prompt_tokens;
+            if (finished) {
+                if (p.prefill_affinity == primary_seq) p.prefill_affinity.reset();
+            } else if (!p.prefill_affinity || !p.valid(*p.prefill_affinity) ||
+                       p.sequence(*p.prefill_affinity).phase != detail::Phase::Prefill) {
+                p.prefill_affinity = primary_seq;
+            }
+        }
         forward.rows = tx.rows;
         submit(p, std::move(*reservation), {{}, std::move(forward)});
         return tx.ticket;

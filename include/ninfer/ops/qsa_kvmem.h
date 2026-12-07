@@ -30,6 +30,15 @@ struct QsaKvMemCollectArgs {
     std::uint32_t* miss_count         = nullptr; // [1]
     std::uint32_t* miss_entries       = nullptr; // [max_misses], packed (row << 20) | logical_page
     std::uint32_t max_misses          = 0;
+
+    // M2.2 Mapped pinned zero-copy fast sync (optional; nullptr uses legacy device-buffer path).
+    std::uint32_t* mapped_seq_done      = nullptr; // device ptr to mapped host uint32_t
+    std::uint32_t* mapped_miss_count    = nullptr; // device ptr to mapped host uint32_t
+    std::uint32_t* mapped_used_bitmap   = nullptr; // device ptr to mapped host [max_rows * bitmap_words]
+    std::uint32_t* mapped_inline_misses = nullptr; // device ptr to mapped host [mapped_inline_cap]
+    std::uint32_t* block_done_counter   = nullptr; // device ptr to 1 uint32_t (zeroed before launch)
+    std::uint32_t mapped_inline_cap     = 0;
+    std::uint32_t expected_seq          = 0;
 };
 
 // Scans qsa_indexer block_ids on GPU, builds per-row used_bitmap, and collects deduplicated
@@ -40,5 +49,11 @@ void qsa_kvmem_collect_missing(const QsaKvMemCollectArgs& args, CudaExecutionVie
 void qsa_kvmem_patch_table(std::int64_t* page_offsets, std::int64_t table_stride,
                            const QsaKvMemTablePatch* patches, std::uint32_t count,
                            CudaExecutionView execution);
+
+// M2.2 Zero-copy GPU scatter of `num_pages` contiguous pages (each `page_bytes`) from
+// `src_contiguous` (mapped pinned host memory) into `dst_pool` at `dst_offsets[p]`.
+void qsa_kvmem_scatter_h2d(void* dst_pool, const void* src_contiguous,
+                           const std::int64_t* dst_offsets, std::uint32_t num_pages,
+                           std::size_t page_bytes, CudaExecutionView execution);
 
 } // namespace ninfer::ops

@@ -126,6 +126,7 @@ void SessionImpl::clear(Sequence& s) noexcept {
         found != resident_sequences.end() && found->second == &s)
         resident_sequences.erase(found);
     vision_window.revoke(member(s));
+    if (prefill_affinity && *prefill_affinity == member(s).sequence) prefill_affinity.reset();
     try {
         release_residency(member(s).residency);
         s.capture.reset();
@@ -562,12 +563,18 @@ std::uint32_t ResumeState::frontier() const noexcept { return state_ ? state_->f
 std::optional<SequenceHandle> Session::prefill_continuation() const {
     const auto owner = impl_->vision_window.owner();
     if (owner && impl_->valid(owner->sequence)) return owner->sequence;
+    if (impl_->kvmem_prefill_affinity && impl_->prefill_affinity &&
+        impl_->valid(*impl_->prefill_affinity) &&
+        impl_->sequence(*impl_->prefill_affinity).phase == detail::Phase::Prefill) {
+        return *impl_->prefill_affinity;
+    }
     return {};
 }
 
 void Session::yield_prefill(SequenceHandle sequence) {
     const auto owner = impl_->vision_window.owner();
     if (owner && owner->sequence == sequence) impl_->vision_window.revoke(*owner);
+    if (impl_->prefill_affinity == sequence) impl_->prefill_affinity.reset();
 }
 
 } // namespace ninfer::models::qwen4

@@ -35,8 +35,9 @@ SessionPlan plan_session(const ExecutionPlan& execution) {
     const auto histories =
         count(std::uint64_t(states) + 3ULL * execution.shape.max_concurrency + 2);
     const auto kvmem_bytes = execution.kvmem.enabled ? execution.kvmem.host_kv_bytes : 0ULL;
-    plan.context.ranks.push_back(
-        {rank, execution.capacity.device_bytes, execution.host_context_bytes, kvmem_bytes});
+    plan.context.ranks.push_back({rank, execution.capacity.device_bytes,
+                                  execution.host_context_bytes, kvmem_bytes,
+                                  execution.nvme_cold.enabled()});
     plan.context.state = {states, {{0, {{rank, image.image_bytes, image.alignment}}}}};
     const auto add_pool = [&](std::size_t page_bytes, std::size_t alignment,
                               const KVExecutionTableLayout& table, bool kvmem_backed) {
@@ -55,10 +56,14 @@ SessionPlan plan_session(const ExecutionPlan& execution) {
     };
     add_pool(execution.persistent.main.record_bytes, execution.persistent.main.record_alignment,
              execution.persistent.main.tables, execution.kvmem.enabled);
-    if (execution.persistent.main.split)
+    if (execution.persistent.main.split) {
         add_pool(execution.persistent.main.indexer_pages.page_bytes,
                  execution.persistent.main.indexer_pages.alignment,
                  execution.persistent.main.indexer_tables, false);
+        if (execution.kvmem.enabled && plan.context.pools.size() >= 2) {
+            plan.context.pools.back().logical_pages = plan.context.pools.front().logical_pages;
+        }
+    }
     if (execution.persistent.mtp)
         add_pool(execution.persistent.mtp->record_bytes,
                  execution.persistent.mtp->record_alignment, execution.persistent.mtp->tables,
@@ -89,7 +94,8 @@ runtime::ContextMetadataPlan session_metadata_plan(const ExecutionPlan& executio
     }
     for (std::uint32_t i = 0; i < ranks; ++i) {
         schema.ranks.push_back({i, 0, i == rank ? local_rank.host_bytes : 0,
-                                i == rank ? local_rank.kvmem_bytes : 0});
+                                i == rank ? local_rank.kvmem_bytes : 0,
+                                i == rank ? local_rank.host_nvme_aligned : false});
         schema.state.layouts.front().parts.push_back(
             {i, state_part.image_bytes, state_part.alignment});
     }
@@ -133,8 +139,15 @@ runtime::ContextMetadataPlan session_metadata_plan(const ExecutionPlan& executio
          context::PrefixStore::metadata_bytes(0, 0, prefix_layout) + ranks - 1) /
         ranks;
     metadata.bytes_per_record.at(main_class) += prefix_page_cost;
-    metadata.fixed_bytes += (local_rank.host_bytes / geometry.block_bytes) *
-                            geometry.classes[main_class].records_per_block * prefix_page_cost;
+    const std::size_t host_prefix_pages =
+        execution.kvmem.enabled
+            ? (local_rank.host_bytes /
+               (execution.persistent.main.record_bytes +
+                (execution.persistent.main.split ? execution.persistent.main.indexer_pages.page_bytes
+                                                 : 0ULL)))
+            : ((local_rank.host_bytes / geometry.block_bytes) *
+               geometry.classes[main_class].records_per_block);
+    metadata.fixed_bytes += host_prefix_pages * prefix_page_cost;
     if (rank == 0 && execution.workspace.vision)
         metadata.fixed_bytes +=
             ((std::size_t(execution.shape.max_context) + prefix_layout.span_stride - 1) /

@@ -4,6 +4,7 @@
 #include "models/common/speculative/round_plan.h"
 #include "models/qwen4/state/continuation.h"
 #include "models/qwen4/state/kv_cache.h"
+#include "models/qwen4/state/qsa_kvmem.h"
 #include "models/qwen4/definition.h"
 #include "models/common/context/snapshot.h"
 #include "models/common/context/prefix.h"
@@ -345,6 +346,8 @@ public:
     const SessionPlan plan;
     speculative::SpeculativeCostModel cost_model;
     vision::Window vision_window;
+    bool kvmem_prefill_affinity = qsa_kvmem_config_from_env().enabled;
+    std::optional<SequenceHandle> prefill_affinity;
     [[nodiscard]] std::optional<qwen::VisionWork>
     prepare_visual(const Sequence&, std::uint32_t begin, std::uint32_t end);
     const ExecutionShape& shape;

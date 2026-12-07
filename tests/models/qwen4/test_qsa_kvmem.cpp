@@ -215,7 +215,38 @@ void run_test(DeviceContext& device) {
         }
     }
 
+    // 7. M2.2 Multi-block prefill (>32 cols) mapped zero-copy spin test!
+    require(kvmem.stats().mapped_spin_waits >= 2, "M2.2 decode mapped_spin_waits must be exercised");
+    kvmem.set_active_rows({});
+    DeviceBuffer pref_ids(device.device(), 512 * 64 * sizeof(std::int32_t));
+    DeviceBuffer pref_cnt(device.device(), 64 * sizeof(std::int32_t));
+    DeviceBuffer pref_row(device.device(), 1 * sizeof(std::int32_t));
+    DeviceBuffer pref_val(device.device(), 1 * sizeof(std::int32_t));
+    DeviceBuffer pref_pos(device.device(), 64 * sizeof(std::int32_t));
+    std::vector<std::int32_t> h_pids(512 * 64, -1), h_pcnt(64, 1), h_ppos(64, 0);
+    // 64 columns, referencing pages 0..3 at layer 3 (triggers multi-block kernel!)
+    for (int c = 0; c < 64; ++c) h_pids[c * 512] = (c % 4) * 16 + 2;
+    const std::int32_t h_prow = 0, h_pval = 64;
+    pref_ids.copy_from_host(h_pids.data(), h_pids.size() * 4);
+    pref_cnt.copy_from_host(h_pcnt.data(), h_pcnt.size() * 4);
+    pref_row.copy_from_host(&h_prow, 4);
+    pref_val.copy_from_host(&h_pval, 4);
+    pref_pos.copy_from_host(h_ppos.data(), h_ppos.size() * 4);
+    ops::QsaBlockSelection psel{Tensor(pref_ids.span(), DType::I32, {512, 64, 1}),
+                                Tensor(pref_cnt.span(), DType::I32, {64, 1})};
+    ops::QsaBatchView pbatch{Tensor(pref_pos.span(), DType::I32, {64, 1}),
+                             Tensor(pref_val.span(), DType::I32, {1}),
+                             Tensor(pref_row.span(), DType::I32, {1})};
+    const auto prev_spins = kvmem.stats().mapped_spin_waits;
+    kvmem.materialize(3, psel, pbatch, device.execution_view());
+    device.synchronize();
+    require(kvmem.stats().mapped_spin_waits == prev_spins + 1,
+            "multi-block prefill (>32 cols) must complete via mapped_spin_waits");
+    for (std::uint32_t p = 0; p < 4; ++p)
+        verify_vram_page(device, cache, kvmem, 3, 0, p, p, layer_stride);
+
     std::cout << "PASS test_qsa_kvmem (misses=" << kvmem.stats().page_misses
+              << ", mapped_spin=" << kvmem.stats().mapped_spin_waits
               << ", fastpaths=" << kvmem.stats().zero_miss_fastpaths
               << ", zero_sync=" << kvmem.stats().zero_sync_fastpaths
               << ", evictions=" << kvmem.stats().evictions
