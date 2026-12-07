@@ -94,6 +94,10 @@ public:
         cumulative_stats_.speculative_accepted_per_position.resize(speculative_positions_);
         for (const auto& placement : instance_.session->placement_descriptions())
             cumulative_stats_.placements.push_back({.id = placement.id});
+        lane_prefill_tokens_.assign(max_concurrency_, 0);
+        lane_decode_tokens_.assign(max_concurrency_, 0);
+        cumulative_stats_.lanes.resize(max_concurrency_);
+        for (std::uint32_t l = 0; l < max_concurrency_; ++l) cumulative_stats_.lanes[l].lane = l;
         stats_snapshot_             = cumulative_stats_;
         published_snapshot_.runtime = cumulative_stats_;
         published_snapshot_.ranks.assign(instance_.executor->observations().begin(),
@@ -826,6 +830,8 @@ private:
     std::vector<std::uint8_t> row_flags_;
     std::vector<CommitDecision> commit_decisions_;
     std::vector<CommitPreview> commit_preview_;
+    std::vector<std::uint64_t> lane_prefill_tokens_;
+    std::vector<std::uint64_t> lane_decode_tokens_;
     RuntimeStats cumulative_stats_;
     RuntimeStats stats_snapshot_;
     EngineSnapshot published_snapshot_;

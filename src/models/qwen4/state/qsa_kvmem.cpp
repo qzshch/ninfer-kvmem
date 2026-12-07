@@ -1,6 +1,7 @@
 #include "models/qwen4/state/qsa_kvmem.h"
 
 #include "core/transfer.h"
+#include "ninfer/observability/kvmem_telemetry.h"
 
 #include <algorithm>
 #include <bit>
@@ -172,6 +173,11 @@ QsaKvMem::QsaKvMem(DeviceContext& device, const QsaCacheLayout& layout, std::siz
     scratch_async_d2h_.reserve(1024);
     for (auto& vp : scratch_patches_) vp.reserve(256);
     active_rows_.reserve(static_cast<std::size_t>(max_rows_));
+    auto& live = ninfer::qsa_kvmem_live_telemetry();
+    live.enabled.store(1, std::memory_order_relaxed);
+    live.hot_cap_bytes.store(hot_vram_.size(), std::memory_order_relaxed);
+    live.slots_total.store(num_slots_, std::memory_order_relaxed);
+    live.host_cap_bytes.store(host_backing_.size(), std::memory_order_relaxed);
 }
 
 QsaKvMem::~QsaKvMem() {
@@ -304,6 +310,9 @@ void QsaKvMem::complete_async_d2h_slot(AsyncD2HSlot& slot) {
     }
     stats_.async_writebacks += slot.items.size();
     stats_.d2h_bytes += slot.items.size() * layer_stride_;
+    auto& live = ninfer::qsa_kvmem_live_telemetry();
+    live.async_writebacks.store(stats_.async_writebacks, std::memory_order_relaxed);
+    live.d2h_bytes.store(stats_.d2h_bytes, std::memory_order_relaxed);
     slot.items.clear();
     slot.active = false;
     slot.gen    = 0;
@@ -381,6 +390,9 @@ void QsaKvMem::flush_d2h_batch(std::span<const PendingCopy> items, CudaExecution
         }
         stats_.dirty_writebacks += n;
         stats_.d2h_bytes += n * layer_stride_;
+        auto& live = ninfer::qsa_kvmem_live_telemetry();
+        live.dirty_writebacks.store(stats_.dirty_writebacks, std::memory_order_relaxed);
+        live.d2h_bytes.store(stats_.d2h_bytes, std::memory_order_relaxed);
         pos += n;
     }
 }
@@ -425,6 +437,8 @@ void QsaKvMem::flush_h2d_batch(std::span<const PendingCopy> items, CudaExecution
         h2d_slot_done_[ring_idx]->record(cuda.stream());
         h2d_slot_pending_[ring_idx] = true;
         stats_.h2d_bytes += n * layer_stride_;
+        ninfer::qsa_kvmem_live_telemetry().h2d_bytes.store(stats_.h2d_bytes,
+                                                           std::memory_order_relaxed);
         pos += n;
     }
 }
@@ -787,6 +801,15 @@ void QsaKvMem::materialize(std::uint32_t layer, const ops::QsaBlockSelection& se
         ++stats_.materialize_calls;
         ++stats_.zero_miss_fastpaths;
         ++stats_.zero_sync_fastpaths;
+        if (layer == 0) {
+            auto& live = ninfer::qsa_kvmem_live_telemetry();
+            live.materialize_calls.store(stats_.materialize_calls, std::memory_order_relaxed);
+            live.zero_miss_fast.store(stats_.zero_miss_fastpaths, std::memory_order_relaxed);
+            live.zero_sync_fast.store(stats_.zero_sync_fastpaths, std::memory_order_relaxed);
+            live.slots_used.store(resident_map_.size(), std::memory_order_relaxed);
+            live.hot_used_bytes.store(resident_map_.size() * layer_stride_,
+                                      std::memory_order_relaxed);
+        }
         return;
     }
     ops::QsaKvMemCollectArgs args{};
@@ -808,6 +831,15 @@ void QsaKvMem::materialize_ragged(std::uint32_t layer, const ops::QsaBlockSelect
         ++stats_.materialize_calls;
         ++stats_.zero_miss_fastpaths;
         ++stats_.zero_sync_fastpaths;
+        if (layer == 0) {
+            auto& live = ninfer::qsa_kvmem_live_telemetry();
+            live.materialize_calls.store(stats_.materialize_calls, std::memory_order_relaxed);
+            live.zero_miss_fast.store(stats_.zero_miss_fastpaths, std::memory_order_relaxed);
+            live.zero_sync_fast.store(stats_.zero_sync_fastpaths, std::memory_order_relaxed);
+            live.slots_used.store(resident_map_.size(), std::memory_order_relaxed);
+            live.hot_used_bytes.store(resident_map_.size() * layer_stride_,
+                                      std::memory_order_relaxed);
+        }
         return;
     }
     ops::QsaKvMemCollectArgs args{};
@@ -1021,6 +1053,15 @@ void QsaKvMem::materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectA
     for (std::uint32_t l = 0; l < num_layers_; ++l) {
         if (!scratch_patches_[l].empty()) apply_patches(l, scratch_patches_[l], cuda);
     }
+    auto& live = ninfer::qsa_kvmem_live_telemetry();
+    live.materialize_calls.store(stats_.materialize_calls, std::memory_order_relaxed);
+    live.zero_miss_fast.store(stats_.zero_miss_fastpaths, std::memory_order_relaxed);
+    live.zero_sync_fast.store(stats_.zero_sync_fastpaths, std::memory_order_relaxed);
+    live.mapped_spin_waits.store(stats_.mapped_spin_waits, std::memory_order_relaxed);
+    live.page_misses.store(stats_.page_misses, std::memory_order_relaxed);
+    live.evictions.store(stats_.evictions, std::memory_order_relaxed);
+    live.slots_used.store(resident_map_.size(), std::memory_order_relaxed);
+    live.hot_used_bytes.store(resident_map_.size() * layer_stride_, std::memory_order_relaxed);
 }
 
 } // namespace ninfer::models::qwen4

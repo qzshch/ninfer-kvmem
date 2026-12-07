@@ -1,4 +1,6 @@
 #include "serve/http_server.h"
+#include "ninfer/observability/kvmem_telemetry.h"
+#include <cstdio>
 
 #include "serve/anthropic_messages.h"
 #include "serve/http_transport.h"
@@ -443,6 +445,62 @@ void HttpServer::register_routes() {
         res.set_header("Cache-Control", "no-store");
         res.set_content(metrics_.render(stats, observations_.snapshot(), service_->is_available()),
                         "text/plain; version=0.0.4; charset=utf-8");
+    });
+    server_.Get("/v1/kvmem/telemetry", [this](const httplib::Request&, httplib::Response& res) {
+        const auto snap  = observations_.normalize(service_->snapshot());
+        const auto& rt   = snap.runtime;
+        const auto kvmem = ninfer::qsa_kvmem_live_telemetry().snapshot();
+        nlohmann::json lanes_j = nlohmann::json::array();
+        for (const auto& l : rt.lanes) {
+            lanes_j.push_back({{"lane", l.lane},
+                               {"state", l.state},
+                               {"request_id", l.request_id},
+                               {"prompt_tokens", l.prompt_tokens},
+                               {"cached_tokens", l.cached_tokens},
+                               {"output_tokens", l.output_tokens},
+                               {"prefill_tokens_total", l.prefill_tokens_total},
+                               {"decode_tokens_total", l.decode_tokens_total}});
+        }
+        nlohmann::json sess_j = nlohmann::json::array();
+        for (const auto& s : rt.cache_sessions) {
+            const char* tier_str = s.tier >= 2 ? "L1+L2" : (s.tier == 1 ? "L2" : "L3");
+            char id_buf[32];
+            std::snprintf(id_buf, sizeof(id_buf), "sess-%04llx",
+                          static_cast<unsigned long long>(s.owner_token & 0xFFFFULL));
+            sess_j.push_back({{"id", id_buf},
+                              {"owner_token", s.owner_token},
+                              {"tokens", s.frontier_tokens},
+                              {"tier", tier_str},
+                              {"active_lane", s.active_lane},
+                              {"bytes", s.approx_bytes},
+                              {"hits", s.hits},
+                              {"evictions", s.evictions},
+                              {"evict_10m", s.evictions_10m}});
+        }
+        nlohmann::json body = {
+            {"l1",
+             {{"enabled", kvmem.enabled},
+              {"hot_cap_bytes", kvmem.hot_cap_bytes},
+              {"hot_used_bytes", kvmem.hot_used_bytes},
+              {"slots_total", kvmem.slots_total},
+              {"slots_used", kvmem.slots_used},
+              {"host_cap_bytes", kvmem.host_cap_bytes},
+              {"materialize_calls", kvmem.materialize_calls},
+              {"zero_sync_fast", kvmem.zero_sync_fast},
+              {"zero_miss_fast", kvmem.zero_miss_fast},
+              {"page_misses", kvmem.page_misses},
+              {"evictions", kvmem.evictions},
+              {"h2d_bytes", kvmem.h2d_bytes},
+              {"d2h_bytes", kvmem.d2h_bytes}}},
+            {"eviction",
+             {{"evicted_checkpoints", rt.evicted_checkpoints},
+              {"evicted_tokens", rt.evicted_tokens},
+              {"evicted_recomputed_tokens", rt.evicted_recomputed_tokens}}},
+            {"lanes", std::move(lanes_j)},
+            {"sessions", std::move(sess_j)},
+        };
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(body.dump(), "application/json");
     });
     server_.Get(R"(/v1/models/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
         handle_model(req, res);

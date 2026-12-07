@@ -310,10 +310,13 @@ void EngineCore<Instance>::publish_runtime_stats() {
     const auto physical        = instance_.session->physical_usage();
     snapshot.context_pools     = physical.pools;
     snapshot.context_resources = physical.resources;
-    snapshot.prefix_cache      = resources_.statistics();
-    snapshot.context_metadata  = physical.metadata;
-    snapshot.state_objects     = physical.state_objects;
-    snapshot.history_objects   = physical.history_objects;
+    snapshot.prefix_cache              = resources_.statistics();
+    snapshot.evicted_checkpoints       = resources_.evicted_checkpoints();
+    snapshot.evicted_tokens            = resources_.evicted_tokens();
+    snapshot.evicted_recomputed_tokens = resources_.evicted_recomputed_tokens();
+    snapshot.context_metadata          = physical.metadata;
+    snapshot.state_objects             = physical.state_objects;
+    snapshot.history_objects           = physical.history_objects;
     for (auto& pool : snapshot.kv_pools) {
         pool.occupied_page_groups = physical.kv_page_groups.at(pool.id);
     }
@@ -336,16 +339,44 @@ void EngineCore<Instance>::publish_runtime_stats() {
     snapshot.paused_requests        = static_cast<std::uint32_t>(paused_.size());
     snapshot.replaying_requests     = 0;
     snapshot.materializing_requests = materializing_.has_value() ? 1U : 0U;
+    snapshot.lanes.resize(max_concurrency_);
+    std::unordered_map<ContinuationOwnerToken, std::int32_t> active_owner_lanes;
     for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+        auto& ls                = snapshot.lanes[lane];
+        ls                      = {};
+        ls.lane                 = lane;
+        ls.prefill_tokens_total = lane_prefill_tokens_[lane];
+        ls.decode_tokens_total  = lane_decode_tokens_[lane];
         if (slots_[lane] == nullptr) { continue; }
-        request_observations_.push_back(observe_request(*slots_[lane]));
+        const auto& req = *slots_[lane];
+        request_observations_.push_back(observe_request(req));
         ++snapshot.running_requests;
-        if (slots_[lane]->is_prefilling()) { ++snapshot.prefilling_requests; }
-        if (slots_[lane]->is_replaying()) { ++snapshot.replaying_requests; }
-        if (slots_[lane]->is_decode_ready()) { ++snapshot.decode_ready_requests; }
-        if (slots_[lane]->capture_pending) { ++snapshot.capture_pending_requests; }
-        if (slots_[lane]->terminal_reason) { ++snapshot.terminal_pending_requests; }
+        if (req.is_prefilling()) { ++snapshot.prefilling_requests; }
+        if (req.is_replaying()) { ++snapshot.replaying_requests; }
+        if (req.is_decode_ready()) { ++snapshot.decode_ready_requests; }
+        if (req.is_prefilling()) {
+            ls.state = 1;
+        } else if (req.is_decode_ready()) {
+            ls.state = 2;
+        } else if (req.is_replaying()) {
+            ls.state = 4;
+        } else if (req.is_control_ready()) {
+            ls.state = 3;
+        }
+        if (req.capture_pending) { ++snapshot.capture_pending_requests; }
+        if (req.terminal_reason) { ++snapshot.terminal_pending_requests; }
+        ls.request_id = req.id;
+        if (req.admitted_begin) {
+            ls.prompt_tokens = req.admitted_begin->prompt_tokens;
+            ls.cached_tokens = req.admitted_begin->reused_prompt_tokens;
+        }
+        ls.output_tokens = static_cast<std::uint32_t>(req.committed_decode_tokens);
+        if (req.continuation_owner) {
+            active_owner_lanes[req.continuation_owner] = static_cast<std::int32_t>(lane);
+        }
     }
+    resources_.session_residency_snapshot(*instance_.session, active_owner_lanes,
+                                          snapshot.cache_sessions, 16);
     for (const auto& request : paused_) request_observations_.push_back(observe_request(*request));
     if (materializing_) request_observations_.push_back(observe_request(*materializing_->request));
     std::sort(request_observations_.begin(), request_observations_.end(),

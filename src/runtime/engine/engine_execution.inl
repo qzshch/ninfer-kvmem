@@ -188,6 +188,11 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
             if (!preview[row].cancelled) {
                 cumulative_stats_.committed_decode_tokens += decisions[row].accepted_tokens;
                 flight.requests[row]->committed_decode_tokens += decisions[row].accepted_tokens;
+                if (flight.requests[row]->lane &&
+                    flight.requests[row]->lane->value < lane_decode_tokens_.size()) {
+                    lane_decode_tokens_[flight.requests[row]->lane->value] +=
+                        decisions[row].accepted_tokens;
+                }
             }
         }
     }
@@ -282,6 +287,9 @@ void EngineCore<Instance>::resolve_prefill_progress(
         const auto& step    = progress.rows[row];
         ++request->host_timing.prefill_units;
         cumulative_stats_.computed_prefill_tokens += step.processed_prompt_tokens;
+        if (request->lane && request->lane->value < lane_prefill_tokens_.size()) {
+            lane_prefill_tokens_[request->lane->value] += step.processed_prompt_tokens;
+        }
         if (!request->admitted_begin) {
             throw std::logic_error("prefill progress has no committed admission summary");
         }

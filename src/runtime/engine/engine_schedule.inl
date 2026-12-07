@@ -331,6 +331,11 @@ void EngineCore<Instance>::resolve_context_progress(
             cumulative_stats_.reused_prompt_tokens += control.summary.reused_prompt_tokens;
             cumulative_stats_.prompt_tokens += control.summary.prompt_tokens;
             cumulative_stats_.last_selected_frontier_tokens = control.summary.reused_prompt_tokens;
+            if (request->base_plan) {
+                resources_.record_evicted_recompute(*instance_.session, *request->base_plan,
+                                                    control.summary.prompt_tokens,
+                                                    control.summary.reused_prompt_tokens);
+            }
             // Generation start was published when the first binding obtained its resources.
         }
         finish_engine_phase(boundary, EngineHostPhase::Boundary);

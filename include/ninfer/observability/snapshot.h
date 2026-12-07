@@ -105,6 +105,35 @@ struct RuntimeStats {
     // Sum of the largest per-rank copy time in each completed Context operation.
     // Host scheduling gaps are excluded.
     double actual_context_transfer_seconds = 0.0;
+
+    // Context eviction & evicted-then-recomputed token accounting.
+    std::uint64_t evicted_checkpoints       = 0;
+    std::uint64_t evicted_tokens            = 0;
+    std::uint64_t evicted_recomputed_tokens = 0;
+
+    struct LaneRuntimeStats {
+        std::uint32_t lane                 = 0;
+        std::uint8_t state                 = 0; // 0=idle, 1=prefill, 2=decode, 3=control, 4=replay
+        std::uint64_t request_id           = 0;
+        std::uint32_t prompt_tokens        = 0;
+        std::uint32_t cached_tokens        = 0;
+        std::uint32_t output_tokens        = 0;
+        std::uint64_t prefill_tokens_total = 0;
+        std::uint64_t decode_tokens_total  = 0;
+    };
+    std::vector<LaneRuntimeStats> lanes;
+
+    struct CacheSessionResidency {
+        std::uint64_t owner_token     = 0;
+        std::uint32_t frontier_tokens = 0;
+        std::uint64_t approx_bytes    = 0;
+        std::uint8_t tier             = 0; // 0=L3 NVMe, 1=L2 RAM, 2=L1+L2 active
+        std::int32_t active_lane      = -1;
+        std::uint64_t hits            = 0;
+        std::uint64_t evictions       = 0;
+        std::uint32_t evictions_10m   = 0;
+    };
+    std::vector<CacheSessionResidency> cache_sessions;
 };
 
 enum class ContextCostPresetSource : std::uint8_t {

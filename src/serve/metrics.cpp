@@ -1,4 +1,5 @@
 #include "serve/metrics.h"
+#include "ninfer/observability/kvmem_telemetry.h"
 
 #include "product/speculative_options.h"
 #include "product/statistics.h"
@@ -604,6 +605,68 @@ std::string Metrics::render(const EngineSnapshot& snapshot, const ServiceSnapsho
     counter("media_singleflight_waits_total", snapshot.media.singleflight_waits,
             "Shared in-flight media preparations.");
     counter("media_evictions_total", snapshot.media.evictions, "Media cache evictions.");
+    counter("context_evictions_total", stats.evicted_checkpoints,
+            "Evicted checkpoints removed by reclaim.");
+    counter("context_evicted_tokens_total", stats.evicted_tokens,
+            "Non-overlapping prefix tokens evicted from cache.");
+    counter("context_evicted_recomputed_tokens_total", stats.evicted_recomputed_tokens,
+            "Input tokens recomputed after their cached prefix was previously evicted.");
+    if (!stats.lanes.empty()) {
+        header("lane_state", "gauge",
+               "Per-lane state (0=idle,1=prefill,2=decode,3=control,4=replay).");
+        for (const auto& l : stats.lanes)
+            out << "ninfer_lane_state{lane=\"" << l.lane << "\"} " << static_cast<int>(l.state)
+                << '\n';
+        header("lane_prompt_tokens", "gauge", "Current prompt tokens on resident lane.");
+        for (const auto& l : stats.lanes)
+            out << "ninfer_lane_prompt_tokens{lane=\"" << l.lane << "\"} " << l.prompt_tokens
+                << '\n';
+        header("lane_cached_tokens", "gauge", "Current reused prompt tokens on resident lane.");
+        for (const auto& l : stats.lanes)
+            out << "ninfer_lane_cached_tokens{lane=\"" << l.lane << "\"} " << l.cached_tokens
+                << '\n';
+        header("lane_output_tokens", "gauge", "Current committed decode tokens on resident lane.");
+        for (const auto& l : stats.lanes)
+            out << "ninfer_lane_output_tokens{lane=\"" << l.lane << "\"} " << l.output_tokens
+                << '\n';
+        header("lane_prefill_tokens_total", "counter",
+               "Cumulative computed prefill tokens per lane.");
+        for (const auto& l : stats.lanes)
+            out << "ninfer_lane_prefill_tokens_total{lane=\"" << l.lane << "\"} "
+                << l.prefill_tokens_total << '\n';
+        header("lane_decode_tokens_total", "counter",
+               "Cumulative committed decode tokens per lane.");
+        for (const auto& l : stats.lanes)
+            out << "ninfer_lane_decode_tokens_total{lane=\"" << l.lane << "\"} "
+                << l.decode_tokens_total << '\n';
+    }
+    const auto kvmem = ninfer::qsa_kvmem_live_telemetry().snapshot();
+    if (kvmem.enabled) {
+        header("kvmem_l1_bytes", "gauge", "QsaKvMem L1 hot VRAM pool capacity and used bytes.");
+        out << "ninfer_kvmem_l1_bytes{kind=\"capacity\"} " << kvmem.hot_cap_bytes << '\n'
+            << "ninfer_kvmem_l1_bytes{kind=\"used\"} " << kvmem.hot_used_bytes << '\n';
+        header("kvmem_l1_slots", "gauge", "QsaKvMem L1 single-layer hot VRAM slots.");
+        out << "ninfer_kvmem_l1_slots{kind=\"capacity\"} " << kvmem.slots_total << '\n'
+            << "ninfer_kvmem_l1_slots{kind=\"used\"} " << kvmem.slots_used << '\n';
+        gauge("kvmem_l1_host_capacity_bytes", kvmem.host_cap_bytes,
+              "QsaKvMem L2 pageable Host RAM capacity bytes.");
+        header("kvmem_l1_fastpaths_total", "counter", "QsaKvMem L1 materialize fastpath counters.");
+        out << "ninfer_kvmem_l1_fastpaths_total{kind=\"materialize\"} " << kvmem.materialize_calls
+            << '\n'
+            << "ninfer_kvmem_l1_fastpaths_total{kind=\"zero_sync\"} " << kvmem.zero_sync_fast
+            << '\n'
+            << "ninfer_kvmem_l1_fastpaths_total{kind=\"zero_miss\"} " << kvmem.zero_miss_fast
+            << '\n'
+            << "ninfer_kvmem_l1_fastpaths_total{kind=\"mapped_spin\"} " << kvmem.mapped_spin_waits
+            << '\n';
+        counter("kvmem_l1_misses_total", kvmem.page_misses,
+                "QsaKvMem L1 single-layer page misses.");
+        counter("kvmem_l1_evictions_total", kvmem.evictions, "QsaKvMem L1 hot slot evictions.");
+        header("kvmem_l1_transfer_bytes_total", "counter", "QsaKvMem L2<->L1 transfer bytes.");
+        out << "ninfer_kvmem_l1_transfer_bytes_total{direction=\"h2d\"} " << kvmem.h2d_bytes << '\n'
+            << "ninfer_kvmem_l1_transfer_bytes_total{direction=\"d2h\"} " << kvmem.d2h_bytes
+            << '\n';
+    }
     return out.str();
 }
 
