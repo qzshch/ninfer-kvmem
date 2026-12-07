@@ -76,8 +76,7 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
         (o.max_concurrency != 1 || o.enable_vision ||
          o.speculative.backend != SpeculativeBackend::None))
         throw std::invalid_argument("scoring requires normalized single-lane text options");
-    if (qsa_kvmem_config_from_env().enabled && o.purpose == EnginePurpose::Generation)
-        o.use_cuda_graph = false;
+    // M2.1: Segmented CUDA Graph natively supports QsaKvMem on single-rank generation!
     if (!o.prefill_chunk) o.prefill_chunk = profile.config.text.is_moe() ? 4096 : 1024;
     if (o.prefill_chunk % 128)
         throw std::invalid_argument("prefill chunk must be a multiple of 128");
@@ -143,6 +142,12 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     out.kvmem = (out.profile->local.size == 1 && o.purpose == EnginePurpose::Generation)
                     ? qsa_kvmem_config_from_env()
                     : QsaKvMemConfig{};
+    if (graph_probe && out.kvmem.enabled) {
+        const auto min_bytes = std::max<std::size_t>(
+            4ULL << 20, std::size_t(o.max_concurrency) * out.persistent.main.record_bytes);
+        out.kvmem.hot_vram_bytes = min_bytes;
+        out.kvmem.host_kv_bytes  = min_bytes;
+    }
     out.host_context_bytes =
         out.profile->local.size > 1
             ? 0
@@ -230,7 +235,7 @@ std::size_t ExecutionPlan::host_reservation_bytes() const {
         moe ? moe->description().bridge_pinned_bytes + moe->description().cpu_workspace_bytes : 0;
     const std::size_t bounce_bytes =
         (host_context_bytes ? (2ULL * 2ULL * (16ULL << 20)) : 0ULL) +
-        (kvmem.enabled ? (kvmem.host_kv_bytes + (32ULL << 20)) : 0ULL);
+        (kvmem.enabled ? (kvmem.host_kv_bytes + (96ULL << 20)) : 0ULL);
     return host_context_bytes + bounce_bytes + pinned_draft_bytes + ple_prepare_bytes +
            ple_upload.ordinary_host_bytes + ple_upload.pinned_host_bytes + pinned_io_bytes +
            pinned_output_bytes + pinned_sampling_bytes + pinned_ple_handoff_bytes +

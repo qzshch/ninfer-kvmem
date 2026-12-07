@@ -322,13 +322,49 @@ void RankProgramImpl::prepare_main() {
         for (auto extent : f.verify->extents) f.attention.valid_positions += extent + 1;
     else
         for (const auto& row : f.rows) f.attention.valid_positions += row.ids.size();
+    f.kvmem_writes.clear();
+    if (resources.kvmem) {
+        std::vector<std::int32_t> active_rows;
+        active_rows.reserve(f.rows.size());
+        for (const auto& r : f.rows)
+            active_rows.push_back(static_cast<std::int32_t>(r.main_table.index));
+        resources.kvmem->set_active_rows(active_rows);
+        if (f.packed) {
+            f.kvmem_writes.reserve(f.packed->segments.size());
+            for (auto m : f.packed->segments) {
+                const auto& r = f.rows[m];
+                f.kvmem_writes.push_back({static_cast<std::int32_t>(r.main_table.index),
+                                          r.main_frontier,
+                                          r.main_frontier + static_cast<std::uint32_t>(r.ids.size())});
+            }
+        } else if (f.verify) {
+            f.kvmem_writes.reserve(f.rows.size());
+            for (std::size_t b = 0; b < f.rows.size(); ++b) {
+                const auto& r = f.rows[b];
+                f.kvmem_writes.push_back({static_cast<std::int32_t>(r.main_table.index),
+                                          r.main_frontier,
+                                          r.main_frontier + f.verify->extents[b] + 1U});
+            }
+        } else {
+            f.kvmem_writes.reserve(f.rows.size());
+            for (const auto& r : f.rows) {
+                f.kvmem_writes.push_back({static_cast<std::int32_t>(r.main_table.index),
+                                          r.main_frontier,
+                                          r.main_frontier + static_cast<std::uint32_t>(r.ids.size())});
+            }
+        }
+    }
     if (f.graph_route && !f.sequence) {
+        if (resources.kvmem && !f.kvmem_writes.empty()) {
+            resources.kvmem->prepare_write_pages_all_layers(f.kvmem_writes, cuda);
+        }
         const auto* forward    = std::get_if<ForwardWork>(&f.request.work.operation);
         const auto& route      = *f.graph_route;
         f.graph                = &graphs->target(route);
-        f.target_replay        = {.bucket        = ops::select_context_bucket(f.visible),
-                                  .head          = f.verify || forward->sample != SampleKind::None,
-                                  .active_tokens = dimension(f.batch.active_tokens)};
+        f.target_replay        = {.bucket            = ops::select_context_bucket(f.visible),
+                                  .head              = f.verify || forward->sample != SampleKind::None,
+                                  .active_tokens     = dimension(f.batch.active_tokens),
+                                  .run_segment_hooks = resources.kvmem != nullptr};
         const bool constrained = std::ranges::any_of(f.rows, &WorkRow::constrained);
         if (f.target_replay.head && !f.first_sample && !constrained &&
             f.graph->supports_decision()) {
@@ -370,33 +406,6 @@ void RankProgramImpl::prepare_main() {
     }
     if (!f.sequence) gpu_timer.begin_target();
     const auto records = f.sequence ? Resources::MainRecords{} : resources.main_records(t, batch);
-    f.kvmem_writes.clear();
-    if (resources.kvmem) {
-        if (f.packed) {
-            f.kvmem_writes.reserve(f.packed->segments.size());
-            for (auto m : f.packed->segments) {
-                const auto& r = f.rows[m];
-                f.kvmem_writes.push_back({static_cast<std::int32_t>(r.main_table.index),
-                                          r.main_frontier,
-                                          r.main_frontier + static_cast<std::uint32_t>(r.ids.size())});
-            }
-        } else if (f.verify) {
-            f.kvmem_writes.reserve(f.rows.size());
-            for (std::size_t b = 0; b < f.rows.size(); ++b) {
-                const auto& r = f.rows[b];
-                f.kvmem_writes.push_back({static_cast<std::int32_t>(r.main_table.index),
-                                          r.main_frontier,
-                                          r.main_frontier + f.verify->extents[b] + 1U});
-            }
-        } else {
-            f.kvmem_writes.reserve(f.rows.size());
-            for (const auto& r : f.rows) {
-                f.kvmem_writes.push_back({static_cast<std::int32_t>(r.main_table.index),
-                                          r.main_frontier,
-                                          r.main_frontier + static_cast<std::uint32_t>(r.ids.size())});
-            }
-        }
-    }
     const execution::TextExecution execution{resources.workspace,
                                              *resources.states,
                                              *resources.main,
@@ -445,6 +454,13 @@ void RankProgramImpl::after_main() {
     auto& f = *compute;
     if (!f.sequence && !f.graph_main) gpu_timer.end_target();
     f.run.reset();
+    if (resources.kvmem) {
+        if (!f.verify && !f.kvmem_writes.empty()) {
+            resources.kvmem->enqueue_completed_writebacks(f.kvmem_writes, cuda);
+        } else {
+            resources.kvmem->release_step_pins();
+        }
+    }
     const auto* source    = std::get_if<ForwardWork>(&f.request.work.operation);
     const bool speculative_decode =
         shape.draft_tokens && source && source->kind == ForwardKind::Ordinary;

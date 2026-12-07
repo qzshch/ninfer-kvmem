@@ -150,35 +150,102 @@ void ResidentBody::prepare(DeviceContext& device, ParallelExecution* parallel,
     if (proposal) proposal_.emplace(device, *proposal);
     main_sites_ = prepare_readouts(cuda, capture.readouts);
     if (capture.handoff) handoff_.emplace(cuda, capture.handoff);
-    graph_.prepare(
-        cuda,
-        [&] {
-            if (proposal_) proposal_->record(cuda, parallel, *proposal, gate_steps);
-            record_readouts(cuda, main_sites_, [&](const ReadoutRecorder& readout) {
-                capture.body(
-                    readout,
-                    [&] {
-                        if (!handoff_) throw std::logic_error("unbound target handoff");
-                        handoff_->append(stream);
-                    },
-                    [&] {
-                        if (capture.head) head_.capture(stream, capture.head);
-                    },
-                    [&](cudaStream_t readback_stream, const GraphBody& body) {
-                        readback_.capture(readback_stream, body);
-                    });
+    if (capture.segmented_body) {
+        if (parallel)
+            throw std::logic_error("segmented resident graph does not support parallel collectives");
+        segments_.clear();
+        std::optional<DecodeGraphCapture> active_cap;
+        const auto start_seg = [&] {
+            segments_.emplace_back();
+            active_cap.emplace(stream);
+        };
+        const auto end_seg = [&](SegmentHook hook) {
+            auto& seg            = segments_.back();
+            seg.graph.definition = active_cap->finish();
+            active_cap.reset();
+            seg.after_segment = std::move(hook);
+        };
+        std::size_t next_site = 0;
+        start_seg();
+        if (proposal_) proposal_->record(cuda, parallel, *proposal, gate_steps);
+        capture.segmented_body(
+            [&](const ContextBucketSite::Capture& site_cap) {
+                if (next_site == main_sites_.size())
+                    throw std::logic_error("unbound segmented graph readout");
+                main_sites_[next_site].record(cuda, site_cap);
+                segments_.back().site_indices.push_back(next_site++);
+            },
+            [&] {
+                if (!handoff_) throw std::logic_error("unbound target handoff");
+                handoff_->append(stream);
+                segments_.back().has_handoff = true;
+            },
+            [&] {
+                if (capture.head) {
+                    head_.capture(stream, capture.head);
+                    segments_.back().has_head = true;
+                }
+            },
+            [&](cudaStream_t readback_stream, const GraphBody& body) {
+                readback_.capture(readback_stream, body);
+                segments_.back().has_readback = true;
+            },
+            [&](SegmentHook hook) {
+                end_seg(std::move(hook));
+                start_seg();
             });
-            if (capture.decision) decision_.emplace().capture(stream, capture.decision);
-        },
-        parallel);
-    if (handoff_ && !handoff_->appended())
-        throw std::logic_error("target handoff was not recorded");
-    if (proposal_) proposal_->finish(graph_.communication);
-    GraphPatchCalibration calibration;
-    if (proposal_) proposal_->add_calibration(graph_.executable, calibration);
-    calibration.add(graph_.executable, main_sites_);
-    if (handoff_) calibration.add(graph_.executable, *handoff_);
-    calibration.run(preparation, [&] { graph_.executable.upload(stream); });
+        if (capture.decision) {
+            decision_.emplace().capture(stream, capture.decision);
+            segments_.back().has_decision = true;
+        }
+        end_seg({});
+        if (next_site != main_sites_.size())
+            throw std::logic_error("segmented graph readouts were not consumed");
+        if (handoff_ && !handoff_->appended())
+            throw std::logic_error("target handoff was not recorded");
+        if (proposal_) proposal_->finish(segments_.front().graph.communication);
+        for (std::size_t i = 0; i < segments_.size(); ++i) {
+            auto& seg = segments_[i];
+            seg.graph.executable.instantiate(seg.graph.definition);
+            seg.graph.executable.upload(stream);
+            GraphPatchCalibration calibration;
+            if (i == 0 && proposal_) proposal_->add_calibration(seg.graph.executable, calibration);
+            for (const auto idx : seg.site_indices)
+                calibration.add(seg.graph.executable, {&main_sites_[idx], 1});
+            if (seg.has_handoff) calibration.add(seg.graph.executable, *handoff_);
+            calibration.run(preparation, [&] { seg.graph.executable.upload(stream); });
+        }
+    } else {
+        graph_.prepare(
+            cuda,
+            [&] {
+                if (proposal_) proposal_->record(cuda, parallel, *proposal, gate_steps);
+                record_readouts(cuda, main_sites_, [&](const ReadoutRecorder& readout) {
+                    capture.body(
+                        readout,
+                        [&] {
+                            if (!handoff_) throw std::logic_error("unbound target handoff");
+                            handoff_->append(stream);
+                        },
+                        [&] {
+                            if (capture.head) head_.capture(stream, capture.head);
+                        },
+                        [&](cudaStream_t readback_stream, const GraphBody& body) {
+                            readback_.capture(readback_stream, body);
+                        });
+                });
+                if (capture.decision) decision_.emplace().capture(stream, capture.decision);
+            },
+            parallel);
+        if (handoff_ && !handoff_->appended())
+            throw std::logic_error("target handoff was not recorded");
+        if (proposal_) proposal_->finish(graph_.communication);
+        GraphPatchCalibration calibration;
+        if (proposal_) proposal_->add_calibration(graph_.executable, calibration);
+        calibration.add(graph_.executable, main_sites_);
+        if (handoff_) calibration.add(graph_.executable, *handoff_);
+        calibration.run(preparation, [&] { graph_.executable.upload(stream); });
+    }
 }
 
 void ResidentBody::select_body(const TargetReplay& replay) {
@@ -189,11 +256,34 @@ void ResidentBody::select_body(const TargetReplay& replay) {
     if (decision_) decision_->set_enabled(executable, replay.decision);
 }
 
+void ResidentBody::launch_segmented(CudaExecutionView cuda, const TargetReplay& replay,
+                                    std::optional<std::uint32_t> slot,
+                                    std::uint32_t active_steps) {
+    for (std::size_t i = 0; i < segments_.size(); ++i) {
+        auto& seg                        = segments_[i];
+        auto& exec                       = seg.graph.executable;
+        const CommunicationGraphWork* w  = nullptr;
+        if (i == 0 && proposal_) w = proposal_->select(exec, replay.proposal, active_steps);
+        for (const auto idx : seg.site_indices) main_sites_[idx].select(exec, replay.bucket);
+        if (seg.has_handoff) handoff_->select(exec, slot.value());
+        if (seg.has_readback)
+            readback_.set_enabled(exec, replay.readback || replay.proposal.readback);
+        if (seg.has_head) head_.set_enabled(exec, replay.head);
+        if (seg.has_decision && decision_) decision_->set_enabled(exec, replay.decision);
+        seg.graph.launch(cuda, parallel_, w);
+        if (seg.after_segment && replay.run_segment_hooks) seg.after_segment(cuda);
+    }
+}
+
 TargetProgress ResidentBody::start(CudaExecutionView cuda, const TargetReplay& replay,
                                    std::uint32_t active_steps) {
     if (prefix_) {
         begin_prefix(cuda, replay, active_steps);
         return TargetProgress::AwaitingHook;
+    }
+    if (!segments_.empty()) {
+        launch_segmented(cuda, replay, replay.slot, active_steps);
+        return TargetProgress::Complete;
     }
     auto& executable = graph_.executable;
     const auto* work =
@@ -215,7 +305,10 @@ void ResidentBody::begin_prefix(CudaExecutionView cuda, const TargetReplay& repl
     auto& executable = segment.graph.executable;
     if (segment.proposal) (void)segment.proposal->select(executable, replay.proposal, active_steps);
     select_readouts(executable, segment.sites, replay.bucket);
-    select_body(replay);
+    if (segments_.empty())
+        select_body(replay);
+    else
+        prefix_->pending_replay = replay;
     segment.graph.launch(cuda, parallel_);
     prefix_->active = cuda;
 }
@@ -228,9 +321,14 @@ TargetProgress ResidentBody::advance_until(std::size_t end) const {
 
 void ResidentBody::launch_hook(std::uint32_t slot) {
     if (!prefix_ || !prefix_->active) throw std::logic_error("no pending resident graph suffix");
-    handoff_->select(graph_.executable, slot);
-    graph_.launch(*prefix_->active, parallel_);
+    const auto cuda = *prefix_->active;
     prefix_->active.reset();
+    if (!segments_.empty()) {
+        launch_segmented(cuda, prefix_->pending_replay, slot, 0);
+        return;
+    }
+    handoff_->select(graph_.executable, slot);
+    graph_.launch(cuda, parallel_);
 }
 
 TargetProgress ResidentBody::poll() const noexcept {

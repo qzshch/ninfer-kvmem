@@ -9,6 +9,8 @@ namespace ninfer::models {
 
 using GraphBody             = std::function<void()>;
 using StreamSectionRecorder = std::function<void(cudaStream_t, const GraphBody&)>;
+using SegmentHook           = std::function<void(CudaExecutionView)>;
+using SegmentSplit          = std::function<void(SegmentHook)>;
 
 struct ReadoutCapture {
     std::vector<ContextBucketBinding> readouts;
@@ -77,6 +79,11 @@ struct ResidentTargetCapture {
     std::function<void(const ReadoutRecorder&, const GraphBody& handoff, const GraphBody& head,
                        const StreamSectionRecorder& readback)>
         body;
+    // Optional multi-segment capture (e.g. QsaKvMem): splits stream capture at each SegmentSplit
+    // boundary and invokes the associated SegmentHook between segments when replay.run_segment_hooks.
+    std::function<void(const ReadoutRecorder&, const GraphBody& handoff, const GraphBody& head,
+                       const StreamSectionRecorder& readback, const SegmentSplit& split)>
+        segmented_body;
     GraphBody head;
     // Optional device-only decision after the body and its head section.
     GraphBody decision;
@@ -114,7 +121,8 @@ struct TargetReplay {
     bool readback              = false;
     std::int32_t active_tokens = 0;
     ProposalReplay proposal;
-    bool decision = false;
+    bool decision          = false;
+    bool run_segment_hooks = false;
 };
 
 enum class TargetProgress { Complete, WaitingLayer, AwaitingHook };
@@ -147,9 +155,22 @@ private:
         std::vector<PrefixSegment> segments;
         std::size_t layers;
         std::optional<CudaExecutionView> active;
+        TargetReplay pending_replay;
+    };
+
+    struct SegmentedStage {
+        GraphSegment graph;
+        std::vector<std::size_t> site_indices;
+        bool has_handoff  = false;
+        bool has_readback = false;
+        bool has_head     = false;
+        bool has_decision = false;
+        SegmentHook after_segment;
     };
 
     void select_body(const TargetReplay&);
+    void launch_segmented(CudaExecutionView, const TargetReplay&, std::optional<std::uint32_t> slot,
+                          std::uint32_t active_steps);
     std::unique_ptr<Prefix> prefix_;
     std::optional<ProposalBody> proposal_;
     std::vector<ContextBucketSite> main_sites_;
@@ -157,6 +178,7 @@ private:
     DecodeGraphSection head_, readback_;
     std::optional<DecodeGraphSection> decision_;
     GraphSegment graph_;
+    std::vector<SegmentedStage> segments_;
     ParallelExecution* parallel_ = nullptr;
 };
 

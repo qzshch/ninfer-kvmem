@@ -224,34 +224,79 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
         };
     const auto output = main_outputs(p, batch);
     capture.head      = bind_head(p, batch, output.sample);
-    capture.body      = [&p, batch, output, split, host_handoff, boundary,
-                    expected = std::move(expected)](const ReadoutRecorder& record,
-                                                    const GraphBody& handoff, const GraphBody& head,
-                                                    const StreamSectionRecorder& readback) {
-        const bool verify = batch.tokens > 1;
-        if (!split) {
-            if (!verify) p.install_decode(batch.batch);
-            p.gpu_timer.begin_target(true);
-            if (verify) {
-                if (p.parameters.draft)
-                    p.prepare_verify_ids(batch, dimension(p.shape.draft_tokens));
-                p.read_drafts(batch, readback);
+    if (p.resources.kvmem && !p.parallel && prefix_expected.empty()) {
+        auto* kvmem            = p.resources.kvmem.get();
+        capture.segmented_body = [&p, kvmem, batch, output, split, host_handoff, boundary,
+                                  expected = std::move(expected)](
+                                     const ReadoutRecorder& record, const GraphBody& handoff,
+                                     const GraphBody& head, const StreamSectionRecorder& readback,
+                                     const SegmentSplit& split_seg) {
+            const bool verify = batch.tokens > 1;
+            if (!split) {
+                if (!verify) p.install_decode(batch.batch);
+                p.gpu_timer.begin_target(true);
+                if (verify) {
+                    if (p.parameters.draft)
+                        p.prepare_verify_ids(batch, dimension(p.shape.draft_tokens));
+                    p.read_drafts(batch, readback);
+                }
+                p.ple_driver.lookup(batch, nullptr);
             }
-            p.ple_driver.lookup(batch, p.parallel ? &*p.parallel : nullptr);
-        }
-        auto run          = main_run(p, batch, p.cuda);
-        std::size_t next  = 0;
-        const auto submit = [&](const execution::QsaReadout& actual) {
-            record_qsa(record, expected.at(next++), actual);
+            auto run          = main_run(p, batch, p.cuda);
+            std::size_t next  = 0;
+            const auto submit = [&](const execution::QsaReadout& actual) {
+                const auto& exp = expected.at(next);
+                if (exp.query.data != actual.query.data || exp.output.data != actual.output.data ||
+                    exp.scratch.data != actual.scratch.data)
+                    throw std::logic_error(
+                        "Qwen4 Graph readout binding differs from execution layout");
+                const auto qsa_layer = static_cast<std::uint32_t>(next++);
+                record(capture_readout(actual, &execution::QsaReadout::indexer));
+                split_seg([kvmem, qsa_layer, selection = actual.selection,
+                           batch_view = actual.batch](CudaExecutionView exec_cuda) {
+                    kvmem->materialize(qsa_layer, selection, batch_view, exec_cuda);
+                });
+                record(capture_readout(actual, &execution::QsaReadout::attention));
+            };
+            if (!split) resident_prefix(run, boundary, submit);
+            if (host_handoff)
+                handoff();
+            else
+                p.ple_driver.graph_consume(run, batch);
+            resident_suffix(p, run, boundary, output, submit, head);
+            p.gpu_timer.end_target(true);
         };
-        if (!split) resident_prefix(run, boundary, submit);
-        if (host_handoff)
-            handoff();
-        else
-            p.ple_driver.graph_consume(run, batch);
-        resident_suffix(p, run, boundary, output, submit, head);
-        p.gpu_timer.end_target(true);
-    };
+    } else {
+        capture.body = [&p, batch, output, split, host_handoff, boundary,
+                        expected = std::move(expected)](const ReadoutRecorder& record,
+                                                        const GraphBody& handoff,
+                                                        const GraphBody& head,
+                                                        const StreamSectionRecorder& readback) {
+            const bool verify = batch.tokens > 1;
+            if (!split) {
+                if (!verify) p.install_decode(batch.batch);
+                p.gpu_timer.begin_target(true);
+                if (verify) {
+                    if (p.parameters.draft)
+                        p.prepare_verify_ids(batch, dimension(p.shape.draft_tokens));
+                    p.read_drafts(batch, readback);
+                }
+                p.ple_driver.lookup(batch, p.parallel ? &*p.parallel : nullptr);
+            }
+            auto run          = main_run(p, batch, p.cuda);
+            std::size_t next  = 0;
+            const auto submit = [&](const execution::QsaReadout& actual) {
+                record_qsa(record, expected.at(next++), actual);
+            };
+            if (!split) resident_prefix(run, boundary, submit);
+            if (host_handoff)
+                handoff();
+            else
+                p.ple_driver.graph_consume(run, batch);
+            resident_suffix(p, run, boundary, output, submit, head);
+            p.gpu_timer.end_target(true);
+        };
+    }
     return capture;
 }
 

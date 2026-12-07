@@ -20,7 +20,9 @@ void GraphInputs::prepare() {
     auto& r            = owner_.resources;
     const auto& images = r.plan.persistent.state.images;
     std::vector<RecordSpec> specs{{images.image_bytes, images.alignment}};
-    specs.push_back({r.plan.persistent.main.record_bytes, r.plan.persistent.main.record_alignment});
+    if (!r.kvmem)
+        specs.push_back(
+            {r.plan.persistent.main.record_bytes, r.plan.persistent.main.record_alignment});
     if (r.plan.persistent.main.split)
         specs.push_back({r.plan.persistent.main.indexer_pages.page_bytes,
                          r.plan.persistent.main.indexer_pages.alignment});
@@ -47,6 +49,13 @@ void GraphInputs::prepare() {
     };
     for (std::uint32_t b = 0; b < owner_.shape.max_concurrency; ++b)
         state_offsets_.push_back(allocate(0));
+    if (r.kvmem) {
+        const auto dummy_bytes =
+            std::size_t(owner_.shape.max_concurrency) * r.plan.persistent.main.record_bytes;
+        if (dummy_bytes > r.kvmem->hot_vram().bytes)
+            throw std::logic_error("Graph KVMem records exceed hot VRAM pool");
+        CUDA_CHECK(cudaMemsetAsync(r.kvmem->hot_vram().data, 0, dummy_bytes, owner_.cuda.stream()));
+    }
     for (std::uint32_t pool = 0; pool < r.pool_count(); ++pool) {
         auto& tables         = r.pool_tables(pool);
         const auto capacity  = tables.logical_page_capacity();
@@ -54,7 +63,11 @@ void GraphInputs::prepare() {
         mappings_[pool]      = PinnedHostBuffer(row_bytes * owner_.shape.max_concurrency);
         std::vector<std::int64_t> offsets(capacity);
         for (std::uint32_t b = 0; b < owner_.shape.max_concurrency; ++b) {
-            const auto page_offset = allocate(pool + 1);
+            const auto page_offset =
+                (r.kvmem && pool == kMainKvPool)
+                    ? static_cast<std::int64_t>(std::size_t(b) *
+                                                r.plan.persistent.main.record_bytes)
+                    : allocate(r.kvmem ? pool : pool + 1);
             std::fill(offsets.begin(), offsets.end(), page_offset);
             const auto staging = mappings_[pool].span().subspan(b * row_bytes, row_bytes);
             tables.publish(b, 0, offsets, staging, owner_.cuda);
@@ -81,6 +94,7 @@ GraphInputs::~GraphInputs() {
     // prepare() reports execution failures; unwinding still drains the staging readers.
     (void)cudaStreamSynchronize(owner_.cuda.stream());
     for (const auto id : allocations_) records_->release(id);
+    if (owner_.resources.kvmem) owner_.resources.kvmem->reset_tables();
 }
 
 void GraphInputs::stage() {
