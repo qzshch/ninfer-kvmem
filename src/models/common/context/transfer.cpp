@@ -334,6 +334,17 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
             timers_[segment].start();
         }
         if (const auto* copy = std::get_if<RecordCopy>(&actions.operations[i])) {
+            if (storage_->is_kvmem_copy(*copy)) {
+                flush_all();
+                (void)storage_->execute(actions.operations[i], staging, execution);
+                if (segment < segments_.size())
+                    ++segments_[segment].observed.work.copy_operations;
+                if (segment < segments_.size() && segments_[segment].end == i + 1) {
+                    timers_[segment].record_stop();
+                    ++segment;
+                }
+                continue;
+            }
             const auto dst = storage_->range(copy->destination);
             const auto src = storage_->range(copy->source);
             if (src.device == Device::cpu() && !src.host_pinned && dst.device != Device::cpu()) {

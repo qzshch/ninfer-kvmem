@@ -172,9 +172,9 @@ void ExecutionTableStorage::publish(std::int32_t row_index, std::uint32_t logica
 
 ContextStorage::ContextStorage(MemorySpan device_arena, MemorySpan host_arena,
                                std::span<const ContextTableStorage> tables,
-                               std::uint32_t logical_rank)
+                               std::uint32_t logical_rank, ContextKvMemHooks* kvmem)
     : logical_rank_(logical_rank), device_arena_(device_arena), host_arena_(host_arena),
-      tables_(tables.begin(), tables.end()) {
+      tables_(tables.begin(), tables.end()), kvmem_(kvmem) {
     validate_memory(device_arena_);
     validate_memory(host_arena_);
     if (device_arena_.device.type() != DeviceType::CUDA || device_arena_.bytes > INT64_MAX) {
@@ -187,9 +187,11 @@ ContextStorage::ContextStorage(MemorySpan device_arena, MemorySpan host_arena,
               [](const auto& left, const auto& right) { return left.pool_id < right.pool_id; });
     for (std::size_t i = 0; i < tables_.size(); ++i) {
         const auto& table = tables_[i];
+        const bool is_kvmem_table = kvmem_ && table.pool_id == kvmem_->pool_id();
         if (!table.tables || table.tables->matrix().device != device_arena_.device ||
-            table.tables->context_arena_.data != device_arena_.data ||
-            table.tables->context_arena_.bytes != device_arena_.bytes ||
+            (!is_kvmem_table && (table.tables->context_arena_.data != device_arena_.data ||
+                                 table.tables->context_arena_.bytes != device_arena_.bytes)) ||
+            (is_kvmem_table && table.tables->context_arena_.device != device_arena_.device) ||
             (i != 0 && tables_[i - 1].pool_id == table.pool_id)) {
             throw std::invalid_argument("Context execution tables are inconsistent");
         }
@@ -201,6 +203,11 @@ ContextStorage::ContextStorage(MemorySpan device_arena, MemorySpan host_arena,
         }
         mapping_capacity_ += elements;
     }
+}
+
+bool ContextStorage::is_kvmem_copy(const RecordCopy& copy) const noexcept {
+    return kvmem_ != nullptr && copy.resource.pool.has_value() &&
+           copy.resource.pool->index == kvmem_->pool_id();
 }
 
 MemorySpan ContextStorage::range(ContextRange record) const {
@@ -316,11 +323,34 @@ void ContextStorage::validate(const ContextActions& actions, ConstMemorySpan sta
                 if constexpr (std::is_same_v<T, RecordClear>) {
                     (void)range(value.destination);
                 } else if constexpr (std::is_same_v<T, RecordCopy>) {
-                    (void)range(value.source);
-                    (void)range(value.destination);
+                    if (is_kvmem_copy(value)) {
+                        const auto check_kv = [&](ContextRange r) {
+                            if (r.memory == ContextMemory::Device) {
+                                if (r.offset < 0)
+                                    throw std::out_of_range("KVMem offset is negative");
+                                (void)kvmem_->host_backing().subspan(
+                                    static_cast<std::size_t>(r.offset), r.bytes);
+                            } else {
+                                (void)range(r);
+                            }
+                        };
+                        check_kv(value.source);
+                        check_kv(value.destination);
+                    } else {
+                        (void)range(value.source);
+                        (void)range(value.destination);
+                    }
                     validate_copy(value.source, value.destination);
                 } else if constexpr (std::is_same_v<T, MappingUpdate>) {
-                    tables(value.pool_id).validate(value.row, value.logical_begin, value.offsets);
+                    if (kvmem_ && value.pool_id == kvmem_->pool_id()) {
+                        const auto& tbl = tables(value.pool_id);
+                        if (value.row < 0 || value.row >= tbl.row_count() ||
+                            value.logical_begin > tbl.logical_page_capacity() ||
+                            value.offsets.size() > tbl.logical_page_capacity() - value.logical_begin)
+                            throw std::out_of_range("KVMem mapping exceeds execution table row");
+                    } else {
+                        tables(value.pool_id).validate(value.row, value.logical_begin, value.offsets);
+                    }
                 } else if constexpr (std::is_same_v<T, PeerCopy>) {
                     if (value.peer == logical_rank_ || value.ranges.empty() ||
                         value.ranges.size() > kContextActionBatchOffsets)
@@ -360,6 +390,32 @@ std::size_t ContextStorage::execute(const ContextAction& action, MemorySpan stag
                 }
             } else if constexpr (std::is_same_v<T, RecordCopy>) {
                 if (value.source == value.destination || value.source.bytes == 0) return 0;
+                if (is_kvmem_copy(value)) {
+                    if (value.source.memory == ContextMemory::Device &&
+                        value.destination.memory == ContextMemory::Device) {
+                        kvmem_->on_host_copy(value.destination.offset, value.source.offset,
+                                             value.source.bytes, execution);
+                    } else if (value.source.memory == ContextMemory::Device &&
+                               value.destination.memory == ContextMemory::Host) {
+                        kvmem_->flush_host_range(value.source.offset, value.source.bytes,
+                                                 execution);
+                        copy_bytes(range(value.destination),
+                                   kvmem_->host_backing().subspan(
+                                       static_cast<std::size_t>(value.source.offset),
+                                       value.source.bytes));
+                    } else if (value.source.memory == ContextMemory::Host &&
+                               value.destination.memory == ContextMemory::Device) {
+                        kvmem_->invalidate_host_range(value.destination.offset,
+                                                      value.destination.bytes, execution);
+                        copy_bytes(kvmem_->host_backing().subspan(
+                                       static_cast<std::size_t>(value.destination.offset),
+                                       value.destination.bytes),
+                                   range(value.source));
+                    } else {
+                        copy_bytes(range(value.destination), range(value.source));
+                    }
+                    return 0;
+                }
                 const auto source      = range(value.source);
                 const auto destination = range(value.destination);
                 if (host_only(action)) {
@@ -371,6 +427,11 @@ std::size_t ContextStorage::execute(const ContextAction& action, MemorySpan stag
                     copy_bytes_async(destination, source, execution);
                 }
             } else if constexpr (std::is_same_v<T, MappingUpdate>) {
+                if (kvmem_ && value.pool_id == kvmem_->pool_id()) {
+                    kvmem_->on_mapping_update(value.row, value.logical_begin, value.offsets,
+                                              execution);
+                    return 0;
+                }
                 const auto& table = tables(value.pool_id);
                 table.publish(value.row, value.logical_begin, value.offsets, staging, execution);
                 return value.offsets.size() * table.layer_count() * sizeof(std::int64_t);

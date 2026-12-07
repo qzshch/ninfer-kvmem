@@ -125,6 +125,7 @@ void encode_directory(distributed::wire::Encoder& out, const ContextDirectorySpe
         out.u32(rank.rank);
         out.u64(rank.device_bytes);
         out.u64(rank.host_bytes);
+        out.u64(rank.kvmem_bytes);
     }
     out.u32(c.state.logical_capacity);
     out.u64(c.state.layouts.size());
@@ -143,6 +144,7 @@ void encode_directory(distributed::wire::Encoder& out, const ContextDirectorySpe
         for (auto n : {pool.pool_id, pool.logical_pages, pool.histories, pool.page_capacity,
                        pool.table_rows})
             out.u32(n);
+        out.u8(pool.kvmem_backed ? 1 : 0);
         out.u64(pool.parts.size());
         for (const auto& part : pool.parts) {
             out.u32(part.rank);
@@ -154,8 +156,8 @@ void encode_directory(distributed::wire::Encoder& out, const ContextDirectorySpe
 
 ContextDirectorySpec decode_directory(distributed::wire::Decoder& in) {
     ContextDirectorySpec c;
-    c.ranks.resize(in.count(20));
-    for (auto& rank : c.ranks) rank = {in.u32(), in.u64(), in.u64()};
+    c.ranks.resize(in.count(28));
+    for (auto& rank : c.ranks) rank = {in.u32(), in.u64(), in.u64(), in.u64()};
     c.state.logical_capacity = in.u32();
     c.state.layouts.resize(in.count(12));
     for (auto& layout : c.state.layouts) {
@@ -171,6 +173,7 @@ ContextDirectorySpec decode_directory(distributed::wire::Decoder& in) {
         pool.histories     = in.u32();
         pool.page_capacity = in.u32();
         pool.table_rows    = in.u32();
+        pool.kvmem_backed = in.u8() != 0;
         pool.parts.resize(in.count(20));
         for (auto& part : pool.parts) part = {in.u32(), {in.u64(), in.u64()}};
     }

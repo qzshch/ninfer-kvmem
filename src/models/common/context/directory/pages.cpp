@@ -7,16 +7,15 @@
 namespace ninfer::models::context {
 PageAllocationIndex::PageAllocationIndex(RecordDomains& records, MetadataBudget& metadata)
     : records_(&records), metadata_(metadata) {
-    metadata_.reserve(domains_, 2 * records.ranks().size());
-    metadata_.acquire(2 * records.ranks().size() * sizeof(Domain));
-    for (const auto& rank : records.ranks())
-        for (auto memory : {ContextMemory::Device, ContextMemory::Host}) {
-            const ContextDomainId id{rank.rank, memory};
-            const auto& pool = records.pool(id);
-            if (pool.pool_id() != domains_.size())
-                throw std::logic_error("allocation index domains are not contiguous");
-            domains_.push_back(std::make_unique<Domain>(id, pool, metadata));
-        }
+    const auto ids = records.domain_ids();
+    metadata_.reserve(domains_, ids.size());
+    metadata_.acquire(ids.size() * sizeof(Domain));
+    for (const auto id : ids) {
+        const auto& pool = records.pool(id);
+        if (pool.pool_id() != domains_.size())
+            throw std::logic_error("allocation index domains are not contiguous");
+        domains_.push_back(std::make_unique<Domain>(id, pool, metadata));
+    }
 }
 
 std::size_t PageAllocationIndex::record_bytes() noexcept { return sizeof(Replica); }
@@ -32,6 +31,8 @@ std::size_t PageAllocationIndex::extent(const Domain& domain,
     std::size_t count = 0;
     for (const auto& request : requests) {
         if (request.memory != domain.id.memory || !request.count) continue;
+        if (records_->domain_for(domain.id.rank, request.memory, request.layout) != domain.id)
+            continue;
         if (!request.ranks.empty() && std::find(request.ranks.begin(), request.ranks.end(),
                                                 domain.id.rank) == request.ranks.end())
             continue;

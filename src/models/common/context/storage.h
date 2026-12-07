@@ -68,18 +68,39 @@ struct ContextTableStorage {
     ExecutionTableStorage* tables = nullptr;
 };
 
+// Optional virtual host-backed KV memory hook (used by Qwen4 M2 QSA dynamic KVMem).
+// Intercepts canonical mapping updates and host-backed copies for its pool_id while
+// dynamically materializing hot single-layer pages into VRAM on demand.
+class ContextKvMemHooks {
+public:
+    virtual ~ContextKvMemHooks() = default;
+    [[nodiscard]] virtual std::uint32_t pool_id() const noexcept = 0;
+    [[nodiscard]] virtual MemorySpan host_backing() const noexcept = 0;
+    virtual void on_mapping_update(std::int32_t row, std::uint32_t logical_begin,
+                                   std::span<const std::int64_t> offsets,
+                                   CudaExecutionView execution) = 0;
+    virtual void on_host_copy(std::int64_t dst_offset, std::int64_t src_offset,
+                              std::size_t bytes, CudaExecutionView execution) = 0;
+    virtual void flush_host_range(std::int64_t offset, std::size_t bytes,
+                                  CudaExecutionView execution) = 0;
+    virtual void invalidate_host_range(std::int64_t offset, std::size_t bytes,
+                                       CudaExecutionView execution) = 0;
+};
+
 // Borrows rank-owned Device/Host arenas and fixed tables. Allocation, logical identity,
 // address borrowing, maintenance exclusion and publication belong to the directory.
 class ContextStorage {
 public:
     ContextStorage(MemorySpan device_arena, MemorySpan host_arena,
-                   std::span<const ContextTableStorage> tables, std::uint32_t logical_rank = 0);
+                   std::span<const ContextTableStorage> tables, std::uint32_t logical_rank = 0,
+                   ContextKvMemHooks* kvmem = nullptr);
 
     [[nodiscard]] Device device() const noexcept { return device_arena_.device; }
 
     [[nodiscard]] std::uint32_t logical_rank() const noexcept { return logical_rank_; }
 
     [[nodiscard]] MemorySpan range(ContextRange range) const;
+    [[nodiscard]] bool is_kvmem_copy(const RecordCopy& copy) const noexcept;
     [[nodiscard]] const ExecutionTableStorage& tables(std::uint32_t pool_id) const;
     [[nodiscard]] bool host_pinned() const noexcept {
         return !host_arena_.bytes || host_arena_.host_pinned;
@@ -104,6 +125,7 @@ private:
     MemorySpan host_arena_;
     std::vector<ContextTableStorage> tables_;
     std::size_t mapping_capacity_ = 0;
+    ContextKvMemHooks* kvmem_     = nullptr;
 };
 
 } // namespace ninfer::models::context

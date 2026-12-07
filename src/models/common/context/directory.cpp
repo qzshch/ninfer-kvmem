@@ -18,20 +18,28 @@ std::vector<ContextRecordLayout> record_layouts(const ContextDirectorySpec& spec
             layout.parts.push_back({part.rank, {part.image_bytes, part.alignment}});
         result.push_back(std::move(layout));
     }
-    for (const auto& history : spec.pools) result.push_back({history.pool_id + 1, history.parts});
+    for (const auto& history : spec.pools)
+        result.push_back({history.pool_id + 1, history.parts, history.kvmem_backed});
     return result;
 }
 
 std::size_t pool_metadata_budget(const ContextDirectorySpec& spec) {
     std::size_t result = 0;
     for (const auto& rank : spec.ranks) {
-        std::vector<RecordSpec> local;
+        std::vector<RecordSpec> local_all, local_dev, local_kv;
         for (const auto& layout : record_layouts(spec))
-            for (const auto& part : layout.parts)
-                if (part.rank == rank.rank) local.push_back(part.record);
-        const auto geometry = describe_context_pool(local);
-        result += geometry.metadata_bytes(rank.device_bytes);
-        result += geometry.metadata_bytes(rank.host_bytes);
+            for (const auto& part : layout.parts) {
+                if (part.rank != rank.rank) continue;
+                local_all.push_back(part.record);
+                if (rank.kvmem_bytes && layout.kvmem_backed)
+                    local_kv.push_back(part.record);
+                else
+                    local_dev.push_back(part.record);
+            }
+        result += describe_context_pool(local_dev).metadata_bytes(rank.device_bytes);
+        result += describe_context_pool(local_all).metadata_bytes(rank.host_bytes);
+        if (rank.kvmem_bytes && !local_kv.empty())
+            result += describe_context_pool(local_kv).metadata_bytes(rank.kvmem_bytes);
     }
     return result;
 }
@@ -436,14 +444,26 @@ std::size_t ContextDirectory::metadata_bytes(const ContextDirectorySpec& spec) {
                                                   history.page_capacity, history.parts.size()) +
                  std::size_t(history.logical_pages) * HistoryDirectory::page_metadata_bytes();
     for (const auto& rank : spec.ranks) {
-        std::vector<RecordSpec> local;
+        std::vector<RecordSpec> local_all, local_dev, local_kv;
         for (const auto& layout : record_layouts(spec))
-            for (const auto& part : layout.parts)
-                if (part.rank == rank.rank) local.push_back(part.record);
-        const auto geometry = describe_context_pool(local);
+            for (const auto& part : layout.parts) {
+                if (part.rank != rank.rank) continue;
+                local_all.push_back(part.record);
+                if (rank.kvmem_bytes && layout.kvmem_backed)
+                    local_kv.push_back(part.record);
+                else
+                    local_dev.push_back(part.record);
+            }
         bytes += 2 * PageAllocationIndex::domain_bytes() +
-                 PageAllocationIndex::metadata_bytes(geometry.record_limit(rank.device_bytes)) +
-                 PageAllocationIndex::metadata_bytes(geometry.record_limit(rank.host_bytes));
+                 PageAllocationIndex::metadata_bytes(
+                     describe_context_pool(local_dev).record_limit(rank.device_bytes)) +
+                 PageAllocationIndex::metadata_bytes(
+                     describe_context_pool(local_all).record_limit(rank.host_bytes));
+        if (rank.kvmem_bytes && !local_kv.empty()) {
+            bytes += PageAllocationIndex::domain_bytes() +
+                     PageAllocationIndex::metadata_bytes(
+                         describe_context_pool(local_kv).record_limit(rank.kvmem_bytes));
+        }
     }
     return bytes;
 }
@@ -455,7 +475,7 @@ runtime::ContextMetadataPlan ContextDirectory::metadata_plan(const ContextDirect
     auto minimum                   = spec;
     minimum.state.logical_capacity = 0;
     for (auto& history : minimum.pools) history.logical_pages = 0;
-    for (auto& owner : minimum.ranks) owner.device_bytes = owner.host_bytes = 0;
+    for (auto& owner : minimum.ranks) owner.device_bytes = owner.host_bytes = owner.kvmem_bytes = 0;
     const bool control_owner = rank == spec.ranks.front().rank;
     if (control_owner) result.fixed_bytes = metadata_bytes(minimum) - pool_metadata_budget(minimum);
     std::vector<RecordSpec> layouts;
@@ -498,6 +518,25 @@ runtime::ContextMetadataPlan ContextDirectory::metadata_plan(const ContextDirect
     result.fixed_bytes +=
         geometry.metadata_bytes(local->host_bytes) +
         (local->host_bytes / geometry.block_bytes) * (result.bytes_per_block + maximum);
+    if (local->kvmem_bytes) {
+        std::vector<RecordSpec> kv_layouts;
+        for (const auto& history : spec.pools)
+            if (history.kvmem_backed)
+                for (const auto& part : history.parts)
+                    if (part.rank == rank) kv_layouts.push_back(part.record);
+        if (!kv_layouts.empty()) {
+            const auto kv_geo = describe_context_pool(kv_layouts);
+            const auto copies = kv_parts ? kv_parts : spec.ranks.size();
+            const auto per_rec = share(PageDirectory::descriptor_bytes(copies) +
+                                           HistoryDirectory::page_metadata_bytes(),
+                                       copies);
+            const auto rec_lim = kv_geo.record_limit(local->kvmem_bytes);
+            result.fixed_bytes += PageAllocationIndex::domain_bytes() +
+                                  kv_geo.metadata_bytes(local->kvmem_bytes) +
+                                  PageAllocationIndex::metadata_bytes(rec_lim) +
+                                  rec_lim * per_rec;
+        }
+    }
     // Segment pointer arrays and one partially materialized slab per logical directory.
     // Record payloads themselves are charged above per actual physical capacity.
     result.fixed_bytes +=
@@ -1013,7 +1052,8 @@ ContextUsage ContextDirectory::usage() const {
             value.peak_occupied_bytes      = usage.peak_occupied_bytes;
             result.pools.push_back(value);
             const auto add = [&](ninfer::ContextResourceUsage& into, std::uint32_t layout) {
-                const auto& records = records_.usage({rank.rank, memory}, layout);
+                const auto& records =
+                    records_.usage(records_.domain_for(rank.rank, memory, layout), layout);
                 into.live_records += records.live_records;
                 into.live_bytes += records.live_records * records.stride_bytes;
                 const auto cached = records.cached_records * records.stride_bytes;

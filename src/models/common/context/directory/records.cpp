@@ -379,6 +379,11 @@ struct RecordDomains::Domain {
     std::unique_ptr<ContextPool> pool;
     std::vector<Class> classes;
 
+    bool has(std::uint32_t layout) const noexcept {
+        return std::any_of(classes.begin(), classes.end(),
+                           [&](const auto& value) { return value.layout == layout; });
+    }
+
     RecordClassId find(std::uint32_t layout) const {
         const auto it = std::find_if(classes.begin(), classes.end(),
                                      [&](const auto& value) { return value.layout == layout; });
@@ -409,11 +414,13 @@ RecordDomains::RecordDomains(std::span<const ContextRankSpec> ranks,
         for (std::size_t j = 0; j < i; ++j)
             if (ranks_[i].rank == ranks_[j].rank)
                 throw std::invalid_argument("duplicate context rank");
-        for (const auto memory : {ContextMemory::Device, ContextMemory::Host}) {
+        const bool has_kvmem = ranks_[i].kvmem_bytes > 0;
+        const auto add_domain = [&](ContextDomainId did, std::size_t bytes, auto&& include) {
             auto value = std::make_unique<Domain>();
-            value->id  = {ranks_[i].rank, memory};
+            value->id  = did;
             std::vector<RecordSpec> specs;
             for (const auto& layout : layouts_) {
+                if (!include(layout)) continue;
                 const auto part =
                     std::find_if(layout.parts.begin(), layout.parts.end(),
                                  [&](const auto& item) { return item.rank == value->id.rank; });
@@ -421,8 +428,6 @@ RecordDomains::RecordDomains(std::span<const ContextRankSpec> ranks,
                 specs.push_back(part->record);
                 value->classes.push_back({layout.id, {}});
             }
-            const auto bytes =
-                memory == ContextMemory::Device ? ranks_[i].device_bytes : ranks_[i].host_bytes;
             value->pool = std::make_unique<ContextPool>(static_cast<std::uint32_t>(domains_.size()),
                                                         bytes, specs);
             for (std::size_t j = 0; j < specs.size(); ++j)
@@ -431,6 +436,14 @@ RecordDomains::RecordDomains(std::span<const ContextRankSpec> ranks,
             for (auto& item : value->classes)
                 item.usage.stride_bytes = occupancy.classes.at(item.record_class.index).stride;
             domains_.push_back(std::move(value));
+        };
+        add_domain({ranks_[i].rank, ContextMemory::Device, 0}, ranks_[i].device_bytes,
+                   [&](const ContextRecordLayout& l) { return !(has_kvmem && l.kvmem_backed); });
+        add_domain({ranks_[i].rank, ContextMemory::Host, 0}, ranks_[i].host_bytes,
+                   [](const ContextRecordLayout&) { return true; });
+        if (has_kvmem) {
+            add_domain({ranks_[i].rank, ContextMemory::Device, 1}, ranks_[i].kvmem_bytes,
+                       [](const ContextRecordLayout& l) { return l.kvmem_backed; });
         }
     }
 }
@@ -476,6 +489,24 @@ const RecordDomains::Domain& RecordDomains::domain(ContextDomainId id) const {
     return **it;
 }
 
+std::vector<ContextDomainId> RecordDomains::domain_ids() const {
+    std::vector<ContextDomainId> ids;
+    ids.reserve(domains_.size());
+    for (const auto& d : domains_) ids.push_back(d->id);
+    return ids;
+}
+
+ContextDomainId RecordDomains::domain_for(std::uint32_t rank, ContextMemory memory,
+                                          std::uint32_t layout_id) const {
+    if (memory == ContextMemory::Device && layout(layout_id).kvmem_backed) {
+        const ContextDomainId kv{rank, ContextMemory::Device, 1};
+        if (std::any_of(domains_.begin(), domains_.end(),
+                        [&](const auto& d) { return d->id == kv; }))
+            return kv;
+    }
+    return {rank, memory, 0};
+}
+
 ContextPool& RecordDomains::pool(ContextDomainId id) { return *domain(id).pool; }
 
 const ContextPool& RecordDomains::pool(ContextDomainId id) const { return *domain(id).pool; }
@@ -513,7 +544,7 @@ RecordAssessment RecordDomains::assess_impl(std::span<const RecordDemand> demand
         std::vector<RecordRequest> requests;
         for (const auto& demand : demands) {
             if (!demand.count || demand.memory != value->id.memory ||
-                !selected_rank(demand, value->id.rank))
+                !selected_rank(demand, value->id.rank) || !value->has(demand.layout))
                 continue;
             const auto& spec = layout(demand.layout);
             if (std::none_of(spec.parts.begin(), spec.parts.end(),
@@ -557,7 +588,7 @@ RecordReserveResult RecordDomains::reserve_impl(std::span<const RecordDemand> de
         for (std::size_t i = 0; i < demands.size(); ++i) {
             const auto& demand = demands[i];
             if (!demand.count || demand.memory != value->id.memory ||
-                !selected_rank(demand, value->id.rank))
+                !selected_rank(demand, value->id.rank) || !value->has(demand.layout))
                 continue;
             const auto& spec = layout(demand.layout);
             if (std::none_of(spec.parts.begin(), spec.parts.end(),
@@ -596,7 +627,7 @@ std::optional<RecordReservation> RecordDomains::reserve(const RecordDemand& dema
 void RecordDomains::prepare_returns(RecordReservation& reservation, const RecordDemand& demand) {
     for (const auto& part : layout(demand.layout).parts) {
         if (!selected_rank(demand, part.rank)) continue;
-        auto& local             = domain({part.rank, demand.memory});
+        auto& local             = domain(domain_for(part.rank, demand.memory, demand.layout));
         const auto record_class = local.find(demand.layout);
         auto found              = std::find_if(
             reservation.claims_.begin(), reservation.claims_.end(), [&](const auto& claim) {

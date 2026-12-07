@@ -20,6 +20,7 @@ struct KVDirectorySpec {
     std::uint32_t page_capacity = 0;
     std::uint32_t table_rows    = 0;
     std::vector<RecordPartSpec> parts;
+    bool kvmem_backed = false;
     bool operator==(const KVDirectorySpec&) const = default;
 };
 

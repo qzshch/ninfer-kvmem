@@ -17,6 +17,7 @@ namespace ninfer::models::context {
 struct ContextDomainId {
     std::uint32_t rank                                       = 0;
     ContextMemory memory                                     = ContextMemory::Device;
+    std::uint8_t subpool                                     = 0;
     friend bool operator==(ContextDomainId, ContextDomainId) = default;
 };
 
@@ -24,6 +25,7 @@ struct ContextRankSpec {
     std::uint32_t rank                                       = 0;
     std::size_t device_bytes                                 = 0;
     std::size_t host_bytes                                   = 0;
+    std::size_t kvmem_bytes                                  = 0;
     friend bool operator==(ContextRankSpec, ContextRankSpec) = default;
 };
 
@@ -36,6 +38,7 @@ struct RecordPartSpec {
 struct ContextRecordLayout {
     std::uint32_t id = 0;
     std::vector<RecordPartSpec> parts;
+    bool kvmem_backed = false;
 };
 
 struct ContextRecordBinding {
@@ -143,8 +146,9 @@ private:
     };
 
     [[nodiscard]] static std::size_t hash_record(const RecordRelease& record) noexcept {
-        std::uint64_t h = (static_cast<std::uint64_t>(record.domain.rank) << 33) ^
+        std::uint64_t h = (static_cast<std::uint64_t>(record.domain.rank) << 34) ^
                           (static_cast<std::uint64_t>(record.domain.memory) << 32) ^
+                          (static_cast<std::uint64_t>(record.domain.subpool) << 33) ^
                           (static_cast<std::uint64_t>(record.allocation.pool_id) << 16) ^
                           static_cast<std::uint64_t>(record.allocation.index);
         h ^= record.allocation.generation * 0x9e3779b97f4a7c15ULL;
@@ -245,6 +249,9 @@ public:
 
     [[nodiscard]] std::span<const ContextRankSpec> ranks() const noexcept { return ranks_; }
 
+    [[nodiscard]] std::vector<ContextDomainId> domain_ids() const;
+    [[nodiscard]] ContextDomainId domain_for(std::uint32_t rank, ContextMemory memory,
+                                             std::uint32_t layout_id) const;
     [[nodiscard]] const ContextRecordLayout& layout(std::uint32_t id) const;
     [[nodiscard]] ContextPool& pool(ContextDomainId);
     [[nodiscard]] const ContextPool& pool(ContextDomainId) const;
