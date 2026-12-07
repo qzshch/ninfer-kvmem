@@ -12,6 +12,7 @@ enum class Field {
     ChatTemplate,
     Vision,
     VisionMemoryBudget,
+    VisionMaxPromptTokens,
     Device,
     MaxContext,
     KvDtype,

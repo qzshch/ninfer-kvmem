@@ -17,6 +17,8 @@ constexpr FieldSpec kFields[] = {
     {Field::VisionMemoryBudget, "vision.memory_budget", "--vision-memory-budget", "", "SIZE",
      "Per-rank Vision activation and output-window budget (1GiB); excludes weights.",
      Scope::Generation, ConfigurationUnit::Bytes},
+    {Field::VisionMaxPromptTokens, "vision.max_prompt_tokens", "--vision-max-prompt-tokens", "", "N",
+     "Maximum aggregate Vision tokens per prompt (65536; raw patches = 4x tokens)."},
     {Field::Device, "engine.device", "--device", "", "N", "Local CUDA device ordinal.",
      Scope::Common},
     {Field::MaxContext, "engine.max_context", "--max-context", "", "N",
@@ -334,6 +336,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::Device:
         return integer(value, command_line, 0, std::numeric_limits<int>::max());
     case Field::MaxContext:
+    case Field::VisionMaxPromptTokens:
     case Field::CheckpointInterval:
     case Field::MaxPendingRequests:
     case Field::MaxTokens:

@@ -106,6 +106,9 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         case Field::VisionMemoryBudget:
             value = std::uint64_t{e.vision_memory_budget_bytes};
             break;
+        case Field::VisionMaxPromptTokens:
+            value = std::uint64_t{e.vision_max_prompt_tokens};
+            break;
         case Field::Device:
             value = static_cast<std::uint64_t>(e.device);
             break;
