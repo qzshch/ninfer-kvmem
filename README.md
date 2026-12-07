@@ -1,3 +1,104 @@
+# NInfer-KVMem
+
+> 基于上游 [Neroued/ninfer](https://github.com/Neroued/ninfer)（`8c115d9`）的 **三层无损 QSA 动态 KVMem + NVMe L3 扩展分支**，面向单卡 RTX 5090 / 5090 D（32 GiB VRAM）高并发长上下文多会话生产推理。
+>
+> 历史基线主分支已完整备份至 `archive/main-20261202`，当前 `main` 分支即生产验证版本。
+
+---
+
+## 核心改动概览
+
+本仓库在保持上游计算算子与数值精度 **100% 无损一致**（Bit-Exact）的前提下，针对 **Qwen4-35B-A3B（NVFP4 + FP8 + DFlash2 + Host PLE + Vision）** 的多路 512K 超长上下文场景，完成了以下 6 大模块改造：
+
+### 1. M0 / M1：QSA Indexer 与逐层 KV 解耦 + Pageable Host Context
+- **QSA 池拆分（M0）**：将 Qwen4 QSA 层的压缩 Indexer Key（小体积、全上下文常驻显存）与 10 层主 KV（大体积、按层可独立换页）解耦为独立池，支持单层粒度索引与驻留管理。
+- **Pageable Host Context（M1，`NINFER_HOST_CONTEXT_PAGEABLE=1`）**：以普通可分页主机内存 + `2 × 16 MiB` 固定内存（Pinned）双缓冲环替代巨量 `cudaHostAlloc` 锁页内存，消除 WSL2 / Linux 宿主锁页上限与 OOM 风险。
+
+### 2. M2 / M2.1 / M2.2：三层无损动态 QSA KVMem + 11 段 CUDA Graph + 零拷贝 Scatter H2D
+- **L1 统一热点显存池（M2，`NINFER_QSA_KVMEM=1`）**：4.5 GiB（可配 `NINFER_QSA_KVMEM_HOT_MIB`）统一单层热槽（`93,902` slots ≈ `601K` token 全驻留），配合 GPU 侧 Miss Collector 按 TopK 稀疏块按需换入，不丢弃、不降精任何 KV 页。
+- **零同步快路径与 11 段 CUDA Graph（M2.1）**：热命中路径跳过主机同步（`zero_sync` fastpath）；将 40 层前向按 10 个 QSA 层拆分为 **11 段 CUDA Graph** 捕获与回放，兼顾图加速与动态逐层换页；引入异步 D2H/H2D 写回环。
+- **零拷贝映射散射 H2D 与局部性优先 Prefill（M2.2）**：通过零拷贝映射标志位（`mapped_spin`）与 GPU Scatter H2D 显著降低提交开销（单步提交延迟降低 `~170×`，L2→L1 H2D 带宽达 **`7.06 GB/s`**）；`prefill_continuation()` 采用局部性优先策略，3 路并发超长上下文 Prefill 加速 **`8.6×`**（3 × 455K = `1.336M` tokens `62.2s` 完成，0 暂停 / 0 重算）。
+
+### 3. M3：64 GiB `O_DIRECT` NVMe L3 冷上下文缓存层
+- **无主机内存占用的 NVMe 冷层（`NINFER_NVME_COLD_PATH` / `NINFER_NVME_COLD_THREADS`）**：基于 4 线程 `O_DIRECT` 异步块池，将冷会话的 GDN State + Main KV + Indexer 整包下沉至 NVMe（64 GiB 冷缓存消耗 **0 B Host RAM**），单机实测 `O_DIRECT` 写 `777 MB/s`、读 `2,358 MB/s`，端到端真实多会话负载平均换页速率 **`1.50 – 1.98 GB/s`**，State / MainKV / Indexer 换入换出逐字节精确一致。
+
+### 4. 运行时调度与回收（`reclaim` / `engine_boundary`）深度优化
+- **消除 `try_proactive_demote()` 空转**：为后台主动降级增加 `(checkpoint_catalog_revision, request_epoch)` 失败记忆门控 + `250ms` 冷却下限 + O(1) `checkpoint_has_device_data()` 过滤。
+- **终结 Tier-2 Reused 场景下的逐页（40 KiB）抖动**：在 `demotion_for_group()` 中为同池 KV 换出增加批量下限（至多 `256` 页 / `32 MiB`，且遵守 Host 空闲预算不诱发多余淘汰），一次 `~4ms` 换出即可换来 `16,384` tokens 连续解码缓冲；同时修复 `watermark_demand` 对纯 NVMe 冷 checkpoint 的误判，避免 `pass 0 → pass 1` 双重 `plan_reclaim`。
+- **`PhysicalReclaim` 与 `released_pages` 线性加速**：`HistoryDirectory` 新增 chunk 级顺序拷贝 `copy_logical_pages()`；`released_pages()` 从 `O(N log N)` 排序改为 **`O(N)` 计数数组**；`PhysicalReclaim` 采用稀疏 `touched` 遍历并预分配缓冲区。
+
+### 5. Vision 多图上下文预算可配置化
+- 新增 `vision.max_prompt_tokens` / `--vision-max-prompt-tokens` 启动参数（替换原硬编码 `32,768`），默认提升至 **`65,536` vision tokens**（`= 262,144` raw patches，临时 media buffer `~805 MiB < 2 GiB` 默认上限，**0 额外显存**），解决高分辨率多图 Agent 会话触发 `media_budget_exceeded` 报错的问题。
+
+### 6. 全链路只读可观测性与遥测接口
+- **Prometheus `/metrics` 扩展**：新增无锁原子 **L1 KVMem 热点池指标**（`ninfer_kvmem_l1_*`）、**非重叠淘汰与淘汰后重算 Token 计数**（`ninfer_context_evicted{,_recomputed}_tokens_total`）以及 **逐 Lane 状态与 P/D 吞吐计数**（`ninfer_lane_*`）。
+- **新增 `GET /v1/kvmem/telemetry`**：以轻量 JSON 返回 L1 热点池、淘汰重算、逐 Lane 实时状态与 Top-16 会话的缓存驻留层级（`L1+L2` / `L2` / `L3`）及 10 分钟换出频次（`500ms` 节流快照，零解码路径负担）。
+
+---
+
+## 生产配置配方（脱敏）
+
+完整示例配置见 [examples/configs/rtx5090d-qwen4-35b-a3b-kvmem-nvme.toml](examples/configs/rtx5090d-qwen4-35b-a3b-kvmem-nvme.toml)。
+
+### 硬件与环境基线
+- **GPU**：单卡 NVIDIA GeForce RTX 5090 D（32 GiB GDDR7，SM 12.0，CUDA 13.1/13.4）
+- **CPU / 内存 / 存储**：Linux / WSL2（`47 GiB` 可用内存）+ NVMe SSD（`64 GiB` `O_DIRECT` 冷缓存文件）
+- **模型**：Qwen4-35B-A3B（NVFP4 Routed MoE + FP8 Dense/QSA/GDN/Head + Host RAM NF4 PLE `10.7 GiB` + DFlash2 `K=7` + 27L Vision）
+- **实测显存与内存占用**：VRAM **`~29.2 GiB / 31.8 GiB`**（保留 `~2.6 GiB` 显存余量），Host RAM **`~33 GiB / 47 GiB`**（`16 GiB` L2 KV + `10.7 GiB` PLE + 运行时；`64 GiB` NVMe L3 占用 **0 B RAM**）
+
+### 启动命令
+```bash
+export NINFER_VRAM_BUDGET_MIB=30515
+export NINFER_HOST_CONTEXT_PAGEABLE=1
+export NINFER_QSA_KVMEM=1
+export NINFER_QSA_KVMEM_HOT_MIB=4608
+export NINFER_QSA_KVMEM_CAPACITY_GIB=16
+export NINFER_NVME_COLD_PATH=/var/lib/ninfer-kv-cache/cold_context.bin
+export NINFER_NVME_COLD_THREADS=4
+
+./build/rtx5090-release/apps/ninfer-serve \
+  --config examples/configs/rtx5090d-qwen4-35b-a3b-kvmem-nvme.toml
+```
+
+---
+
+## 生产压测与实测数据（脱敏）
+
+### 1. 离线合成极限测试（3×455K 超长上下文 & NVMe 带宽）
+| 测试项 | 指标 / 结果 |
+|---|---|
+| 3 路并发超长上下文 Prefill（`3 × 455K = 1.336M tokens`） | **`62.2s` 全部通过**（局部性优先策略带来 **`8.6×`** 加速，0 暂停 / 0 重算） |
+| L2 → L1 零拷贝 Mapped Scatter H2D | 实测带宽 **`7.06 GB/s`**，提交延迟降低 **`170×`** |
+| NVMe L3 `O_DIRECT` 独立带宽与精确性校验 | 顺序写 **`776.9 MB/s`**、读 **`2,358.0 MB/s`**，State+MainKV+Indexer 逐字节 bit-exact |
+
+### 2. 真实高强度多会话 Agent 生产流量对比（200K–400K 上下文，3-Lane 并发，DFlash2 K=7，`thinking=xhigh`，Tools + Vision）
+
+| 观测指标 | 优化前（仅 M2.2+M3，存在 `reclaim` 逐页抖动） | 优化后（完整生产版本，L3 顶满 `63.8 / 64 GiB` 持续淘汰稳态） | 提升 / 结论 |
+|---|---:|---:|---|
+| 连续观测时长 & 完成请求 | ~180 分钟 / 736 req | **33.7 分钟 / 315 req**（`0 failed / 0 paused / 0 replayed`） | 零报错零中断 |
+| `host_work[engine_boundary]` 占总宿主机耗时 | **61.4%**（单次最长卡死 `2.98s`） | **7.9%**（L3 未满）→ **19.1%**（L3 满载持续淘汰） | **下降 3.2× – 7.8×** |
+| GPU 有效执行时间占比（`result_stream`） | ~32% | **81.9%**（前 12m）/ **68.6%**（L3 满载 34m） | 算力利用率翻 **2.2× – 2.5×** |
+| **3-Lane 稳态墙钟 Decode 吞吐（30s 窗口）** | **90 – 130 tok/s** | **`350 – 537.2 tok/s`**（34m 含冷启动全均 **`301.5 tok/s`**） | **墙钟 Decode 翻 3× – 4×** |
+| 活跃 GPU Decode 均速 / 单步耗时 | ~550 tok/s / `15.0–18.2 ms` | **`575.5 tok/s`** / **`11.79 ms`**（`batch=2.88`） | 稳定逼近 5090D 带宽上限 |
+| 活跃 Prefill 均速 / 逻辑输入速率 | ~22k tok/s | **`22,364 tok/s` 实算** / **`25,286 tok/s` 逻辑输入** | 3-Lane 并发满速 |
+| 多会话前缀缓存命中率 | 85% – 99% | **83.7%**（`42.74M / 51.06M` tokens，稳态单会话 `97% – 100%`） | 高复用 |
+| 64 GiB NVMe L3 淘汰与淘汰后重算 | — | 淘汰 `152` ckpt（`19.71M` tok），**淘汰后重算仅 `1,782` tok（`0.009%`）** | 64 GiB L3 基本完全覆盖活跃工作集 |
+| 真实业务 NVMe L3 换页总吞吐 | `1,385 MB/s` | 34m 搬运 **`379.6 GB`**（H2D `246.4` + D2H `133.2`），均速 **`1,497.5 MB/s`** | 高速稳定 |
+| DFlash2 接受率（`200K–400K` + `thinking xhigh`） | ~45% | **`45.0% – 55.7%`**（`pos0=65.4% / pos1=43.4% / pos2=27.6%`） | 高于官方 260K 基准（`40.5%`） |
+
+### 3. 核心生产结论与调优边界
+1. **多会话 512K 并发的核心瓶颈不在显存算力，而在换页粒度与缓存控制面**：单卡 32 GiB 通过 `4.5 GiB L1 + 16 GiB L2 + 64 GiB NVMe L3` 成功实现 **3 × 512K 无损并发（逻辑上下文池 `~1.57M` tokens，历史保留 `~8M+` tokens）**；彻底消除逐页（40 KiB）回收抖动后，墙钟 Decode 吞吐直接提升 **3×–4×**。
+2. **Roofline 硬件分析（Qwen4-35B-A3B @ RTX 5090 D）**：
+   - **Prefill（`25.6k tok/s`, `S=150K`）**：每 token 总算量 `6.08 GFLOPs`（FP8 `52.2%` / NVFP4 `33.1%` / BF16+FP32 `14.7%`），实测等效 **`155.6 TFLOPS`**；增大 `prefill_chunk`（`2048 → 4096`）可进一步提升 MoE 专家批尺寸。
+   - **Decode（`batch=2.88`, `575.5 tok/s`）**：每验证 token `7.35 GFLOPs`（等效仅 `6.6 TFLOPS`，算术强度 `~6.8 FLOPs/Byte`），属于典型的 **GDDR7 显存带宽受限型**。算子微调收益极低，**提高并发 Lane 数（如 `3 → 5`）、扩大 L1/L2 容量以压低 L1 miss 与 L2↔L3 换页、在单次 `reclaim()` 内复用 `PhysicalReclaim`** 是最有效的下一阶段加速方向。
+
+---
+
+## 上游文档与构建说明
+
+以下保留上游 [Neroued/ninfer](https://github.com/Neroued/ninfer) 原始构建与使用文档：
+
+---
 # NInfer
 
 > Native C++/CUDA inference for selected models on RTX 5090 and DGX Spark.

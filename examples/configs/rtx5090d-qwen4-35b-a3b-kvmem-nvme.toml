@@ -1,0 +1,53 @@
+# Qwen4-35B-A3B (NVFP4 + DFlash2) — 3×512K Lossless 3-Tier QSA KVMem + NVMe L3 Recipe
+# Target hardware: Single RTX 5090 / RTX 5090 D (32 GiB VRAM, SM 12.0) + 48 GiB Host RAM + NVMe SSD
+#
+# Required environment variables:
+#   export NINFER_VRAM_BUDGET_MIB=30515
+#   export NINFER_HOST_CONTEXT_PAGEABLE=1
+#   export NINFER_QSA_KVMEM=1
+#   export NINFER_QSA_KVMEM_HOT_MIB=4608          # 4.5 GiB L1 unified hot VRAM pool (93,902 single-layer slots)
+#   export NINFER_QSA_KVMEM_CAPACITY_GIB=16       # 16 GiB L2 pageable Host RAM pool (~4x 512K)
+#   export NINFER_NVME_COLD_PATH=/var/lib/ninfer-kv-cache/cold_context.bin
+#   export NINFER_NVME_COLD_THREADS=4             # 4-thread O_DIRECT async NVMe pool
+
+[model]
+path = "/path/to/qwen4_35b_a3b.ninfer"
+vision = true
+
+[vision]
+memory_budget = "512MiB"
+max_prompt_tokens = 65536
+
+[engine]
+max_context = 524288
+max_concurrency = 3
+kv_dtype = "k8v4"
+linear_state_dtype = "fp32"
+ple_placement = "host"
+context_capacity = "1536MiB"
+memory_headroom = "512MiB"
+prefill_chunk = 2048
+cuda_graph = true
+
+[context_cache]
+prefix_reuse = true
+checkpoint_interval = 65536
+host_capacity = "64GiB"
+
+[speculative]
+backend = "dflash2"
+draft_tokens = 7
+proposal_head = "full"
+
+[observability]
+gpu_timing = true
+
+[server]
+host = "127.0.0.1"
+port = 18080
+model_id = "qwen4-35b-a3b"
+
+[logging]
+level = "info"
+stats_interval = "30s"
+request_jsonl = "/var/log/ninfer/requests.jsonl"
