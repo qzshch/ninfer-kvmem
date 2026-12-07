@@ -1,49 +1,142 @@
 #include "models/qwen4/state/kv_cache.h"
 
+#include <stdexcept>
+
 namespace ninfer::models::qwen4 {
 QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, const QsaConfig& config, std::uint32_t layers,
                               std::uint32_t max_context, std::int32_t table_rows,
-                              KvCacheStorage storage) {
+                              KvCacheStorage storage, bool split) {
     const auto head_dim = dimension(config.head_dim), kv_heads = dimension(config.kv_heads);
-    const auto schema = paged_kv_storage_layout(storage, head_dim);
-    KVPageGeometry geometry;
-    for (std::uint32_t i = 0; i < layers; ++i) {
-        geometry.planes.push_back(
-            {schema.key.data_dtype, schema.key.data_leading_extent, kv_heads, 256, 1});
-        geometry.planes.push_back(
-            {schema.value.data_dtype, schema.value.data_leading_extent, kv_heads, 256, 1});
-        if (schema.key.has_scale())
+    const auto schema        = paged_kv_storage_layout(storage, head_dim);
+    const auto page_capacity = (max_context + 63) / 64;
+    if (!split) {
+        KVPageGeometry geometry;
+        for (std::uint32_t i = 0; i < layers; ++i) {
             geometry.planes.push_back(
-                {schema.key.scale_dtype, schema.key.scale_leading_extent, kv_heads, 256, 1});
-        if (schema.value.has_scale())
+                {schema.key.data_dtype, schema.key.data_leading_extent, kv_heads, 256, 1});
             geometry.planes.push_back(
-                {schema.value.scale_dtype, schema.value.scale_leading_extent, kv_heads, 256, 1});
-        geometry.planes.push_back({DType::BF16, dimension(config.index_dim),
-                                   dimension(config.index_kv_heads), 256, config.compression});
+                {schema.value.data_dtype, schema.value.data_leading_extent, kv_heads, 256, 1});
+            if (schema.key.has_scale())
+                geometry.planes.push_back(
+                    {schema.key.scale_dtype, schema.key.scale_leading_extent, kv_heads, 256, 1});
+            if (schema.value.has_scale())
+                geometry.planes.push_back(
+                    {schema.value.scale_dtype, schema.value.scale_leading_extent, kv_heads, 256, 1});
+            geometry.planes.push_back({DType::BF16, dimension(config.index_dim),
+                                       dimension(config.index_kv_heads), 256, config.compression});
+        }
+        const auto pages  = plan_kv_page_layout(geometry);
+        const auto tables = plan_kv_execution_tables(builder, {page_capacity, table_rows});
+        return {.pages            = pages,
+                .record_bytes     = pages.page_bytes,
+                .record_alignment = pages.alignment,
+                .layer_tables     = {tables},
+                .tables           = tables,
+                .indexer_pages    = {},
+                .indexer_tables   = {},
+                .storage          = schema,
+                .layers           = layers,
+                .head_dim         = head_dim,
+                .kv_heads         = kv_heads,
+                .split            = false};
     }
-    return {plan_kv_page_layout(geometry),
-            plan_kv_execution_tables(builder, {(max_context + 63) / 64, table_rows}),
-            schema,
-            layers,
-            head_dim,
-            kv_heads};
+
+    // Split physical layout:
+    // 1) Per-layer K/V geometry (~51.4 KiB/layer in k8v4), replicated across `layers`
+    //    independent GPU execution tables (`layer_tables[0..layers-1]`).
+    KVPageGeometry kv_layer_geometry;
+    kv_layer_geometry.planes.push_back(
+        {schema.key.data_dtype, schema.key.data_leading_extent, kv_heads, 256, 1});
+    kv_layer_geometry.planes.push_back(
+        {schema.value.data_dtype, schema.value.data_leading_extent, kv_heads, 256, 1});
+    if (schema.key.has_scale())
+        kv_layer_geometry.planes.push_back(
+            {schema.key.scale_dtype, schema.key.scale_leading_extent, kv_heads, 256, 1});
+    if (schema.value.has_scale())
+        kv_layer_geometry.planes.push_back(
+            {schema.value.scale_dtype, schema.value.scale_leading_extent, kv_heads, 256, 1});
+    const auto kv_layer_pages = plan_kv_page_layout(kv_layer_geometry);
+    std::vector<KVExecutionTableLayout> layer_tables;
+    layer_tables.reserve(layers);
+    for (std::uint32_t i = 0; i < layers; ++i)
+        layer_tables.push_back(plan_kv_execution_tables(builder, {page_capacity, table_rows}));
+
+    // 2) Dedicated 10-layer QSA Indexer Key geometry (40 KiB/page, always VRAM-resident).
+    KVPageGeometry indexer_geometry;
+    for (std::uint32_t i = 0; i < layers; ++i)
+        indexer_geometry.planes.push_back({DType::BF16, dimension(config.index_dim),
+                                           dimension(config.index_kv_heads), 256,
+                                           config.compression});
+    const auto indexer_pages  = plan_kv_page_layout(indexer_geometry);
+    const auto indexer_tables = plan_kv_execution_tables(builder, {page_capacity, table_rows});
+
+    return {.pages            = kv_layer_pages,
+            .record_bytes     = kv_layer_pages.page_bytes * layers,
+            .record_alignment = kv_layer_pages.alignment,
+            .layer_tables     = layer_tables,
+            .tables           = layer_tables.front(),
+            .indexer_pages    = indexer_pages,
+            .indexer_tables   = indexer_tables,
+            .storage          = schema,
+            .layers           = layers,
+            .head_dim         = head_dim,
+            .kv_heads         = kv_heads,
+            .split            = true};
 }
 
 QsaCache::QsaCache(MemorySpan context, MemorySpan fixed, const QsaCacheLayout& layout)
-    : layout_(layout), context_(context),
-      tables_(fixed, layout.tables, context, layout.pages.page_bytes) {}
+    : QsaCache(context, context, fixed, layout) {}
+
+QsaCache::QsaCache(MemorySpan kv_context, MemorySpan indexer_context, MemorySpan fixed,
+                   const QsaCacheLayout& layout)
+    : layout_(layout), kv_context_(kv_context), indexer_context_(indexer_context),
+      tables_(layout.split ? context::ExecutionTableStorage(fixed, layout.layer_tables, kv_context,
+                                                            layout.record_bytes,
+                                                            layout.pages.page_bytes)
+                           : context::ExecutionTableStorage(fixed, layout.tables, kv_context,
+                                                            layout.pages.page_bytes)) {
+    if (layout_.split) {
+        indexer_tables_.emplace(fixed, layout_.indexer_tables, indexer_context_,
+                                layout_.indexer_pages.page_bytes);
+    }
+}
+
+context::ExecutionTableStorage& QsaCache::indexer_tables() {
+    if (!indexer_tables_) throw std::logic_error("QSA cache does not use a split Indexer table");
+    return *indexer_tables_;
+}
+
+const context::ExecutionTableStorage& QsaCache::indexer_tables() const {
+    if (!indexer_tables_) throw std::logic_error("QSA cache does not use a split Indexer table");
+    return *indexer_tables_;
+}
 
 ops::QsaCacheView QsaCache::layer(std::uint32_t layer) const {
     if (layer >= layout_.layers) throw std::out_of_range("QSA cache layer");
-    const auto& s   = layout_.storage;
-    const auto base = layer * (s.planes_per_layer() + 1);
-    const PagedRecordView records{context_, tables_.matrix(), layout_.pages.geometry.page_tokens};
-    const auto plane = [&](std::uint32_t index) {
-        return PagedPlaneView{records, layout_.pages.planes.at(index)};
+    const auto& s = layout_.storage;
+    if (!layout_.split) {
+        const auto base = layer * (s.planes_per_layer() + 1);
+        const PagedRecordView records{kv_context_, tables_.matrix(),
+                                      layout_.pages.geometry.page_tokens};
+        const auto plane = [&](std::uint32_t index) {
+            return PagedPlaneView{records, layout_.pages.planes.at(index)};
+        };
+        return {{plane(base), plane(base + 1), s.key.has_scale() ? plane(base + 2) : PagedPlaneView{},
+                 s.value.has_scale() ? plane(base + 2 + s.key.has_scale()) : PagedPlaneView{},
+                 layout_.head_dim, layout_.kv_heads, s.storage},
+                {plane(base + s.planes_per_layer())}};
+    }
+    const PagedRecordView kv_records{kv_context_, tables_.matrix(layer),
+                                     layout_.pages.geometry.page_tokens};
+    const auto kv_plane = [&](std::uint32_t index) {
+        return PagedPlaneView{kv_records, layout_.pages.planes.at(index)};
     };
-    return {{plane(base), plane(base + 1), s.key.has_scale() ? plane(base + 2) : PagedPlaneView{},
-             s.value.has_scale() ? plane(base + 2 + s.key.has_scale()) : PagedPlaneView{},
+    const PagedRecordView idx_records{indexer_context_, indexer_tables_->matrix(),
+                                      layout_.indexer_pages.geometry.page_tokens};
+    const PagedPlaneView idx_plane{idx_records, layout_.indexer_pages.planes.at(layer)};
+    return {{kv_plane(0), kv_plane(1), s.key.has_scale() ? kv_plane(2) : PagedPlaneView{},
+             s.value.has_scale() ? kv_plane(2 + s.key.has_scale()) : PagedPlaneView{},
              layout_.head_dim, layout_.kv_heads, s.storage},
-            {plane(base + s.planes_per_layer())}};
+            {idx_plane}};
 }
 } // namespace ninfer::models::qwen4

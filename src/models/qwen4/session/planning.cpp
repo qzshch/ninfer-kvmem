@@ -37,19 +37,27 @@ SessionPlan plan_session(const ExecutionPlan& execution) {
     plan.context.ranks.push_back(
         {rank, execution.capacity.device_bytes, execution.host_context_bytes});
     plan.context.state = {states, {{0, {{rank, image.image_bytes, image.alignment}}}}};
-    const auto add     = [&](const QsaCacheLayout& cache) {
+    const auto add_pool = [&](std::size_t page_bytes, std::size_t alignment,
+                              const KVExecutionTableLayout& table) {
         plan.context.pools.push_back({
-                .pool_id = count(plan.context.pools.size()),
-                .logical_pages =
-                count(capacity / cache.pages.page_bytes + execution.shape.max_concurrency * 2),
-                .histories     = histories,
-                .page_capacity = cache.tables.spec.logical_page_capacity,
-                .table_rows    = static_cast<std::uint32_t>(cache.tables.spec.table_rows),
-                .parts         = {{rank, {cache.pages.page_bytes, cache.pages.alignment}}},
+            .pool_id = count(plan.context.pools.size()),
+            .logical_pages =
+                count(capacity / page_bytes + execution.shape.max_concurrency * 2),
+            .histories     = histories,
+            .page_capacity = table.spec.logical_page_capacity,
+            .table_rows    = static_cast<std::uint32_t>(table.spec.table_rows),
+            .parts         = {{rank, {page_bytes, alignment}}},
         });
     };
-    add(execution.persistent.main);
-    if (execution.persistent.mtp) add(*execution.persistent.mtp);
+    add_pool(execution.persistent.main.record_bytes, execution.persistent.main.record_alignment,
+             execution.persistent.main.tables);
+    if (execution.persistent.main.split)
+        add_pool(execution.persistent.main.indexer_pages.page_bytes,
+                 execution.persistent.main.indexer_pages.alignment,
+                 execution.persistent.main.indexer_tables);
+    if (execution.persistent.mtp)
+        add_pool(execution.persistent.mtp->record_bytes,
+                 execution.persistent.mtp->record_alignment, execution.persistent.mtp->tables);
     plan.context.metadata_budget_bytes = execution.capacity.metadata_budget_bytes;
     if (plan.context.metadata_budget_bytes)
         for (auto& pool : plan.context.pools)

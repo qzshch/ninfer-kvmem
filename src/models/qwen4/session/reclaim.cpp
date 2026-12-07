@@ -39,7 +39,7 @@ context::PhysicalReclaim physical_facts(const SessionImpl& session,
     return {session.checkpoints, session.directory, pools, allowed, excluded};
 }
 
-void seal(Demotion& plan, const std::array<std::vector<std::uint32_t>, 2>* positions = nullptr) {
+void seal(Demotion& plan, const std::array<std::vector<std::uint32_t>, kMaxQsaPools>* positions = nullptr) {
     const auto& session = *plan.owner;
     for (const auto image : plan.images) {
         plan.image_epochs.push_back(session.directory.states().content_epoch(image));
@@ -271,7 +271,7 @@ std::shared_ptr<Demotion> demotion_for_group(const SessionImpl& session,
     auto plan     = std::make_shared<Demotion>();
     plan->owner   = &session;
     plan->records = group.sources;
-    std::array<std::vector<std::uint32_t>, 2> positions;
+    std::array<std::vector<std::uint32_t>, kMaxQsaPools> positions;
     for (std::size_t i = 0; i < count; ++i) {
         const auto& candidate = candidates[i];
         if (candidate.image.valid())
@@ -382,7 +382,7 @@ ContextDemotion SessionImpl::combine_demotions(std::span<const ContextDemotion> 
     plan->owner = this;
     ContextDemotion result;
     std::unordered_set<std::uint32_t> images;
-    std::array<std::unordered_set<std::uint32_t>, 2> pages;
+    std::array<std::unordered_set<std::uint32_t>, kMaxQsaPools> pages;
     for (const auto& quote : quotes) {
         if (!quote.impl || quote.impl->owner != this)
             throw std::invalid_argument("demotion quote belongs to another session");
@@ -441,7 +441,7 @@ bool SessionImpl::prepare_demotion(context::ContextTransaction& migration, const
             migration.add_state_copy(std::move(*transfer), false);
         }
     }
-    std::array<std::vector<context::PageId>, 2> redundant_pages;
+    std::array<std::vector<context::PageId>, kMaxQsaPools> redundant_pages;
     for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool) {
         auto& store = directory.pool(pool).pages();
         std::vector<context::PageId> pages;

@@ -37,10 +37,12 @@ public:
 
     void synchronize() const;
 
-    [[nodiscard]] std::uint32_t pool_count() const { return mtp ? 2 : 1; }
+    [[nodiscard]] std::uint32_t pool_count() const {
+        return (main && main->is_split() ? 2U : 1U) + (mtp ? 1U : 0U);
+    }
 
-    [[nodiscard]] QsaCache& pool(std::uint32_t index);
-    [[nodiscard]] const QsaCache& pool(std::uint32_t index) const;
+    [[nodiscard]] context::ExecutionTableStorage& pool_tables(std::uint32_t index);
+    [[nodiscard]] const context::ExecutionTableStorage& pool_tables(std::uint32_t index) const;
 
     void select_batch(std::uint32_t rows);
 
@@ -77,6 +79,7 @@ private:
     DeviceBuffer context_, persistent_, workspace_;
     PinnedHostBuffer ingress_, egress_, sampling_, compute_aux_, context_counts_;
     PinnedHostBuffer host_context_;
+    HostBuffer host_context_pageable_;
 public:
     std::optional<vision::Storage> vision;
     MemoryArena workspace;

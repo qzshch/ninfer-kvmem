@@ -235,6 +235,44 @@ void cache(DeviceContext& device, KvCacheStorage storage, std::uint32_t layers,
                 "QSA record copy/Host roundtrip dropped a plane");
     }
 }
+
+void split_cache(DeviceContext& device, KvCacheStorage storage, std::uint32_t layers) {
+    LayoutBuilder b;
+    const auto layout =
+        q4::plan_qsa_cache(b, config(false).text.qsa, layers, 256, 3, storage, /*split=*/true);
+    require(layout.split && layout.layer_tables.size() == layers,
+            "split QSA cache must create one execution table per QSA layer");
+    require(layout.indexer_pages.page_bytes == layers * 16ULL * 128 * 2,
+            "split Indexer page must be exact 4 KiB/layer (64 B/tok/layer)");
+    require(layout.record_bytes == layout.pages.page_bytes * layers,
+            "split KV record must be layers * single-layer page bytes");
+    DeviceBuffer tables(device.device(), b.finish());
+    DeviceBuffer kv_backing(device.device(), 2 * layout.record_bytes + 1024);
+    DeviceBuffer idx_backing(device.device(), 2 * layout.indexer_pages.page_bytes + 1024);
+    q4::QsaCache cache(kv_backing.span(), idx_backing.span(), tables.span(), layout);
+    require(cache.kv_tables().layer_count() == layers && cache.indexer_tables().layer_count() == 1,
+            "split QSA execution table layer counts mismatch");
+    // Verify layer(0) and layer(layers-1) have distinct KV table matrices AND separate Indexer backing.
+    const auto v0   = cache.layer(0);
+    const auto vN   = cache.layer(layers - 1);
+    require(v0.main.k_pages.records.page_offsets.data != vN.main.k_pages.records.page_offsets.data,
+            "split KV layers must own independent per-layer page offset tables");
+    require(v0.main.k_pages.records.storage.data != v0.index.keys.records.storage.data,
+            "split KV and Indexer must use independent physical backings");
+    // Verify multi-layer fan-out publish writes base + l * layer_stride to each layer table.
+    const std::array<std::int64_t, 2> kv_offsets{256, -1};
+    PinnedHostBuffer staging(layers * kv_offsets.size() * sizeof(std::int64_t));
+    cache.kv_tables().publish(1, 0, kv_offsets, staging.span(), device.execution_view());
+    device.synchronize();
+    for (std::uint32_t l = 0; l < layers; ++l) {
+        std::array<std::int64_t, 2> got{};
+        const auto row = cache.kv_tables().row(1, l);
+        CUDA_CHECK(cudaMemcpy(got.data(), row.data, sizeof(got), cudaMemcpyDeviceToHost));
+        const auto expected = static_cast<std::int64_t>(256 + l * layout.pages.page_bytes);
+        require(got[0] == expected && got[1] == -1,
+                "split KV multi-layer table publish offset mismatch");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -267,6 +305,7 @@ int main(int argc, char** argv) {
         const std::array<std::size_t, 5> bytes{135168, 71680, 70144, 40960, 55552};
         for (std::size_t i = 0; i < formats.size(); ++i) {
             cache(device, formats[i], 12, bytes[i]);
+            split_cache(device, formats[i], 10);
             cache(device, formats[i], 1, bytes[i]);
         }
         std::cout << "PASS\n";

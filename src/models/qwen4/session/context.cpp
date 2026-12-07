@@ -217,7 +217,7 @@ detail::SessionImpl::plan_binding(const RequestBasePlan& base, runtime::LaneId l
     if ((!resume || resume_kind == ExecutionUnitKind::Prefill) && base.plan_->vision)
         peak = vision::Window{}.limit({}, base.plan_->vision->units, target, peak,
                                       this->plan.vision_max_features);
-    std::array<std::vector<const context::HistoryPrefix*>, 2> retired_prefixes;
+    std::array<std::vector<const context::HistoryPrefix*>, kMaxQsaPools> retired_prefixes;
     for (const auto point : candidate.retired_points) {
         if ((source && point == *source) ||
             std::find(plan.retired.begin(), plan.retired.end(), point) != plan.retired.end())
@@ -252,7 +252,7 @@ detail::SessionImpl::plan_binding(const RequestBasePlan& base, runtime::LaneId l
            .logical_count = static_cast<std::uint32_t>(!source || !resident || !consume)});
     for (std::uint32_t pool = 0; pool < pool_count(); ++pool) {
         const auto* prefix           = checkpoint ? &checkpoint->snapshot.prefix(pool) : nullptr;
-        const auto end               = pool == 0 ? peak : mtp_history_frontier(peak);
+        const auto end               = is_mtp_pool(pool) ? mtp_history_frontier(peak) : peak;
         action.history_targets[pool] = plan.demand.add_history(
             pool, directory.pool(pool).histories().binding_demand(
                       prefix, prefix ? prefix->frontier() : 0, end, retired_prefixes[pool]));
@@ -490,9 +490,9 @@ ResourceReservation detail::SessionImpl::reserve_units(std::span<const Execution
     struct Need {
         detail::Sequence* sequence;
         std::uint32_t end;
-        std::array<std::uint32_t, 2> additional{};
-        std::array<context::ContextDemandId, 2> targets;
-        std::array<context::RecordReservation, 2> prepared;
+        std::array<std::uint32_t, kMaxQsaPools> additional{};
+        std::array<context::ContextDemandId, kMaxQsaPools> targets;
+        std::array<context::RecordReservation, kMaxQsaPools> prepared;
     };
 
     std::vector<Need> needed;
@@ -514,9 +514,10 @@ ResourceReservation detail::SessionImpl::reserve_units(std::span<const Execution
         for (std::uint32_t pool = 0; pool < p.pool_count(); ++pool) {
             const auto& histories = p.directory.pool(pool).histories();
             const auto history    = sequence.histories[pool].handle();
-            const auto begin      = pool ? sequence.continuation.metadata.mtp_frontier.value()
-                                         : sequence.continuation.metadata.main_frontier;
-            const auto end        = pool ? mtp_history_frontier(need.end) : need.end;
+            const bool mtp        = p.is_mtp_pool(pool);
+            const auto begin      = mtp ? sequence.continuation.metadata.mtp_frontier.value()
+                                        : sequence.continuation.metadata.main_frontier;
+            const auto end        = mtp ? mtp_history_frontier(need.end) : need.end;
             const auto pages      = histories.write_pages(history, begin, end);
             const auto held       = histories.reserved_growth_pages(history);
             need.additional[pool] = pages > held ? pages - held : 0;

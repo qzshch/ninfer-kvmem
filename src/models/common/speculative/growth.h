@@ -48,30 +48,35 @@ struct HistoryGrowth {
 };
 
 struct RowGrowth {
-    std::optional<HistoryGrowth> text, backend;
-    using Pages = std::array<std::uint32_t, 2>;
+    std::optional<HistoryGrowth> text, auxiliary, backend;
+    using Pages = std::array<std::uint32_t, 3>;
 
     Pages pages(std::uint32_t depth) const {
-        return {text ? text->extra(depth) : 0, backend ? backend->extra(depth) : 0};
+        return {text ? text->extra(depth) : 0, auxiliary ? auxiliary->extra(depth) : 0,
+                backend ? backend->extra(depth) : 0};
     }
 
     void request(context::ContextDemand& demand, Pages pages) {
         if (text) text->request(demand, pages[0]);
-        if (backend) backend->request(demand, pages[1]);
+        if (auxiliary) auxiliary->request(demand, pages[1]);
+        if (backend) backend->request(demand, pages[2]);
     }
 
     void receive(context::ContextReservation& reserved) {
         if (text) text->receive(reserved);
+        if (auxiliary) auxiliary->receive(reserved);
         if (backend) backend->receive(reserved);
     }
 
     void prepare(std::uint32_t depth) {
         if (text) text->prepare(depth);
+        if (auxiliary) auxiliary->prepare(depth);
         if (backend) backend->prepare(depth);
     }
 
     void adopt() {
         if (text) text->adopt();
+        if (auxiliary) auxiliary->adopt();
         if (backend) backend->adopt();
     }
 };

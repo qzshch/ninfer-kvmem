@@ -35,7 +35,7 @@ __device__ __forceinline__ void prepare_pool(const PrepareArguments& a, int t, i
                                    : coordinate<StridedRope>(a, first - base, b, axis);
     const float2 sc = prepare_sincos<BoundedPhase>(a.frequency[lane], rho);
     norm_rotate<128>(pooled, a.wik, a.epsilon, sc, lane);
-    const auto page = a.tables[p / 64 + std::int64_t(a.table_rows[b]) * a.table_stride];
+    const auto page = a.index_tables[p / 64 + std::int64_t(a.table_rows[b]) * a.index_table_stride];
     auto* out       = a.index_keys.at((p / 4) % 16, 0, page);
 #pragma unroll
     for (int j = 0; j < 4; ++j) out[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
@@ -166,7 +166,7 @@ __device__ __forceinline__ void prepare_ragged_pool(const RaggedPrepareArguments
                                    : coordinate<true>(a, seg_begin + (first - base), 0, axis);
     const float2 sc = prepare_sincos<BoundedPhase>(a.frequency[lane], rho);
     norm_rotate<128>(pooled, a.wik, a.epsilon, sc, lane);
-    const auto page = a.tables[p / 64 + std::int64_t(a.table_rows[seg]) * a.table_stride];
+    const auto page = a.index_tables[p / 64 + std::int64_t(a.table_rows[seg]) * a.index_table_stride];
     auto* out       = a.index_keys.at((p / 4) % 16, 0, page);
 #pragma unroll
     for (int j = 0; j < 4; ++j) out[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);

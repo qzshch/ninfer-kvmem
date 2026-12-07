@@ -20,10 +20,12 @@ void GraphInputs::prepare() {
     auto& r            = owner_.resources;
     const auto& images = r.plan.persistent.state.images;
     std::vector<RecordSpec> specs{{images.image_bytes, images.alignment}};
-    for (std::uint32_t history = 0; history < r.pool_count(); ++history) {
-        const auto& layout = history == 0 ? r.plan.persistent.main : *r.plan.persistent.mtp;
-        specs.push_back({layout.pages.page_bytes, layout.pages.alignment});
-    }
+    specs.push_back({r.plan.persistent.main.record_bytes, r.plan.persistent.main.record_alignment});
+    if (r.plan.persistent.main.split)
+        specs.push_back({r.plan.persistent.main.indexer_pages.page_bytes,
+                         r.plan.persistent.main.indexer_pages.alignment});
+    if (r.plan.persistent.mtp)
+        specs.push_back({r.plan.persistent.mtp->record_bytes, r.plan.persistent.mtp->record_alignment});
     const auto geometry = describe_context_pool(specs);
     std::vector<RecordRequest> demand;
     for (const auto id : geometry.spec_classes)
@@ -46,16 +48,16 @@ void GraphInputs::prepare() {
     for (std::uint32_t b = 0; b < owner_.shape.max_concurrency; ++b)
         state_offsets_.push_back(allocate(0));
     for (std::uint32_t pool = 0; pool < r.pool_count(); ++pool) {
-        auto& tables         = r.pool(pool).tables();
+        auto& tables         = r.pool_tables(pool);
         const auto capacity  = tables.logical_page_capacity();
-        const auto row_bytes = std::size_t(capacity) * sizeof(std::int64_t);
+        const auto row_bytes = std::size_t(capacity) * tables.layer_count() * sizeof(std::int64_t);
         mappings_[pool]      = PinnedHostBuffer(row_bytes * owner_.shape.max_concurrency);
+        std::vector<std::int64_t> offsets(capacity);
         for (std::uint32_t b = 0; b < owner_.shape.max_concurrency; ++b) {
             const auto page_offset = allocate(pool + 1);
-            const auto staging     = mappings_[pool].span().subspan(b * row_bytes, row_bytes);
-            auto* offsets          = static_cast<std::int64_t*>(staging.data);
-            std::fill_n(offsets, capacity, page_offset);
-            tables.publish(b, 0, {offsets, capacity}, staging, owner_.cuda);
+            std::fill(offsets.begin(), offsets.end(), page_offset);
+            const auto staging = mappings_[pool].span().subspan(b * row_bytes, row_bytes);
+            tables.publish(b, 0, offsets, staging, owner_.cuda);
         }
     }
     owner_.ple_driver.prepare_graph_inputs();

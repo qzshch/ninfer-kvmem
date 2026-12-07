@@ -46,6 +46,8 @@ struct PrepareArguments {
     const std::int32_t *positions, *rope, *valid, *table_rows, *offsets;
     const std::int64_t* tables;
     std::int64_t table_stride;
+    const std::int64_t* index_tables;
+    std::int64_t index_table_stride;
     PrepareState<const __nv_bfloat16> tail;
     PrepareState<const std::int32_t> first_rope;
     PrepareColumns<__nv_bfloat16> raw_records;

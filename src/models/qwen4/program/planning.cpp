@@ -18,9 +18,10 @@ PersistentLayout persistent(const execution::ModelProfile& p, const EngineOption
     PersistentLayout out;
     out.state = plan_state_image(p.config, p.local.gdn, o.linear_state_dtype);
     out.main  = plan_qsa_cache(b, p.local.qsa, p.config.text.qsa_layers, o.max_context,
-                               o.max_concurrency, o.kv_cache);
+                               o.max_concurrency, o.kv_cache, /*split=*/true);
     if (p.mtp)
-        out.mtp = plan_qsa_cache(b, p.local.qsa, 1, o.max_context, o.max_concurrency, o.kv_cache);
+        out.mtp = plan_qsa_cache(b, p.local.qsa, 1, o.max_context, o.max_concurrency,
+                                 o.kv_cache, /*split=*/false);
     out.buffers =
         plan_buffers(b, p.config, o, o.prefill_chunk, p.public_tokens, p.local.gdn,
                      p.local.vocabulary, p.local.size, p.ple_placement == ple::Placement::Device);
@@ -195,7 +196,13 @@ std::size_t ExecutionPlan::device_bytes() const {
 
 std::size_t ExecutionPlan::pinned_context_bytes() const {
     const auto mapping_elements = [](const QsaCacheLayout& pool) {
-        return std::size_t(pool.tables.spec.logical_page_capacity) * pool.tables.spec.table_rows;
+        std::size_t total =
+            std::size_t(pool.tables.spec.logical_page_capacity) * pool.tables.spec.table_rows *
+            std::max<std::size_t>(1, pool.layer_tables.size());
+        if (pool.split)
+            total += std::size_t(pool.indexer_tables.spec.logical_page_capacity) *
+                     pool.indexer_tables.spec.table_rows;
+        return total;
     };
     const auto elements = mapping_elements(persistent.main) +
                           (persistent.mtp ? mapping_elements(*persistent.mtp) : 0);
@@ -215,7 +222,9 @@ std::size_t ExecutionPlan::pinned_context_counts_bytes() const {
 std::size_t ExecutionPlan::host_reservation_bytes() const {
     const auto expert =
         moe ? moe->description().bridge_pinned_bytes + moe->description().cpu_workspace_bytes : 0;
-    return host_context_bytes + pinned_draft_bytes + ple_prepare_bytes +
+    const std::size_t bounce_bytes =
+        host_context_bytes ? (2ULL * 2ULL * (16ULL << 20)) : 0ULL;
+    return host_context_bytes + bounce_bytes + pinned_draft_bytes + ple_prepare_bytes +
            ple_upload.ordinary_host_bytes + ple_upload.pinned_host_bytes + pinned_io_bytes +
            pinned_output_bytes + pinned_sampling_bytes + pinned_ple_handoff_bytes +
            pinned_context_bytes() + pinned_aux_bytes() + pinned_context_counts_bytes() + expert +
@@ -232,17 +241,22 @@ runtime::ContextCapacityPlan capacity_plan(const ExecutionPlan& base, const Engi
     const auto& state = base.persistent.state.images;
     plan.records.push_back({state.image_bytes, state.alignment});
     plan.records.push_back(
-        {base.persistent.main.pages.page_bytes, base.persistent.main.pages.alignment});
+        {base.persistent.main.record_bytes, base.persistent.main.record_alignment});
+    if (base.persistent.main.split)
+        plan.records.push_back({base.persistent.main.indexer_pages.page_bytes,
+                                base.persistent.main.indexer_pages.alignment});
     if (base.persistent.mtp)
         plan.records.push_back(
-            {base.persistent.mtp->pages.page_bytes, base.persistent.mtp->pages.alignment});
+            {base.persistent.mtp->record_bytes, base.persistent.mtp->record_alignment});
     const auto geometry = describe_context_pool(plan.records);
     const auto work     = [&](std::string name, std::uint32_t states, std::uint32_t main,
                           std::uint32_t mtp) {
         runtime::ContextStartupWorkingSet set{std::move(name)};
-        set.records.push_back({geometry.spec_classes[0], states});
-        set.records.push_back({geometry.spec_classes[1], main});
-        if (base.persistent.mtp) set.records.push_back({geometry.spec_classes[2], mtp});
+        std::size_t idx = 0;
+        set.records.push_back({geometry.spec_classes[idx++], states});
+        set.records.push_back({geometry.spec_classes[idx++], main});
+        if (base.persistent.main.split) set.records.push_back({geometry.spec_classes[idx++], main});
+        if (base.persistent.mtp) set.records.push_back({geometry.spec_classes[idx++], mtp});
         return set;
     };
     const auto pages = [](std::uint64_t tokens) {

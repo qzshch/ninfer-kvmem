@@ -3,6 +3,7 @@
 #include "core/buffer.h"
 #include "core/context_pool.h"
 #include "models/qwen4/execution/batch.h"
+#include "models/qwen4/state/kv_cache.h"
 
 namespace ninfer::models::qwen4::detail {
 class RankProgramImpl;
@@ -23,7 +24,7 @@ private:
     std::unique_ptr<ContextPool> records_;
     std::vector<AllocationId> allocations_;
     std::vector<std::int64_t> state_offsets_;
-    std::array<PinnedHostBuffer, 2> mappings_;
+    std::array<PinnedHostBuffer, kMaxQsaPools> mappings_;
 };
 
 } // namespace ninfer::models::qwen4::detail

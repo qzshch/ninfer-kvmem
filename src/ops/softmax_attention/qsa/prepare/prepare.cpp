@@ -85,7 +85,12 @@ void validate_kv(const detail::qsa::ViewValidation& v, const QsaKvProjectionView
     vector_planes(main.v_pages, main.v_scale_pages, layout.value);
     common::operand::paged_plane(cache.index.keys, DType::BF16, {128, 16, 1}, 2, v.op,
                                  "index pages", v.device);
-    common::operand::same_paged_records(main.k_pages, cache.index.keys, v.op, "index cache");
+    v.require(cache.index.keys.records.page_tokens == main.k_pages.records.page_tokens &&
+                  cache.index.keys.records.page_offsets.ne[0] ==
+                      main.k_pages.records.page_offsets.ne[0] &&
+                  cache.index.keys.records.page_offsets.ne[1] ==
+                      main.k_pages.records.page_offsets.ne[1],
+              "index cache table dimensions");
     v.require(cache.index.keys.plane.geometry.tokens_per_row == 4, "index record geometry");
 }
 

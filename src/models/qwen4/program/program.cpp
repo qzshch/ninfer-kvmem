@@ -74,8 +74,8 @@ void RankProgramImpl::validate_work(const Work& work, runtime::FrameKind kind) c
             throw std::invalid_argument("Qwen4 PLE token history differs from model configuration");
         check_resident(row.member);
         check_selectors(row.states.at(parameters.profile->local.rank), resources.states->storage());
-        check_table(row.main_table, 0, *resources.main);
-        if (parameters.mtp) check_table(row.mtp_table, 1, *resources.mtp);
+        check_table(row.main_table, kMainKvPool, *resources.main);
+        if (parameters.mtp) check_table(row.mtp_table, resources.main->is_split() ? kMtpPool : 1U, *resources.mtp);
     }
     if (const auto* forward = std::get_if<ForwardWork>(&work.operation);
         forward && forward->prefetch)

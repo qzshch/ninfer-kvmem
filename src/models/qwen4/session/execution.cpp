@@ -223,12 +223,17 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
             if (measure_cost) frontiers.push_back(f);
             if (adaptive_length) adaptive.push_back({limits.back(), f, &s.speculative_state});
             if (hard) {
-                growth[b].text.emplace(p.directory.pool(0).histories(), s.histories[0].handle(), f,
-                                       f + 1);
-                if (options.mtp())
+                growth[b].text.emplace(p.directory.pool(kMainKvPool).histories(),
+                                       s.histories[kMainKvPool].handle(), f, f + 1);
+                if (p.pool_count() > kMainIndexerPool && !p.is_mtp_pool(kMainIndexerPool))
+                    growth[b].auxiliary.emplace(p.directory.pool(kMainIndexerPool).histories(),
+                                                s.histories[kMainIndexerPool].handle(), f, f + 1);
+                if (options.mtp()) {
+                    const auto mp = p.mtp_pool_id();
                     growth[b].backend.emplace(
-                        p.directory.pool(1).histories(), s.histories[1].handle(),
+                        p.directory.pool(mp).histories(), s.histories[mp].handle(),
                         *s.continuation.metadata.mtp_frontier, mtp_history_frontier(f + 1));
+                }
             }
         }
         grant_windows(p.directory, growth, limits);

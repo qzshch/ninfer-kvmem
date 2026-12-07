@@ -3,7 +3,12 @@
 #include "core/transfer.h"
 #include "ninfer/ops/sampling.h"
 
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace ninfer::models::qwen4 {
 namespace {
@@ -26,9 +31,19 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
       compute_aux_(plan.pinned_aux_bytes()), context_counts_(plan.pinned_context_counts_bytes()),
       workspace(workspace_.span().subspan(0, plan.workspace.general_bytes)) {
     if (plan.host_context_bytes) {
+        const char* pageable_env = std::getenv("NINFER_HOST_CONTEXT_PAGEABLE");
+        const bool use_pageable  = !pageable_env || std::string_view(pageable_env) != "0";
         StartupPhaseScope phase(observer, StartupPhase::HostContextPin, StartupProgressUnit::Bytes,
                                 plan.host_context_bytes);
-        host_context_ = PinnedHostBuffer(plan.host_context_bytes);
+        if (use_pageable) {
+            host_context_pageable_ = HostBuffer(plan.host_context_bytes, 4096);
+#ifdef __linux__
+            (void)madvise(host_context_pageable_.data(), host_context_pageable_.size(),
+                          MADV_HUGEPAGE);
+#endif
+        } else {
+            host_context_ = PinnedHostBuffer(plan.host_context_bytes);
+        }
         phase.complete(plan.host_context_bytes, plan.host_context_bytes);
     }
     if (plan.workspace.vision) vision.emplace(device, *plan.workspace.vision);
@@ -41,9 +56,11 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
     if (plan.persistent.mtp)
         mtp = std::make_unique<QsaCache>(context_.span(), backing, *plan.persistent.mtp);
     std::vector<context::ContextTableStorage> pools;
-    for (std::uint32_t i = 0; i < pool_count(); ++i) pools.push_back({i, &pool(i).tables()});
-    context = std::make_unique<context::ContextStorage>(context_.span(), host_context_.span(),
-                                                        pools, p.profile->local.rank);
+    for (std::uint32_t i = 0; i < pool_count(); ++i) pools.push_back({i, &pool_tables(i)});
+    const auto host_arena = host_context_pageable_.size() ? host_context_pageable_.span()
+                                                          : host_context_.span();
+    context = std::make_unique<context::ContextStorage>(context_.span(), host_arena, pools,
+                                                        p.profile->local.rank);
     const auto mapping_elements = plan.pinned_context_bytes() / 2 / sizeof(std::int64_t);
     compute_actions             = std::make_unique<context::ContextMigration>(
         device, *context, device.execution_view(), mapping_elements);
@@ -120,14 +137,18 @@ void Resources::synchronize() const {
     if (failure) std::rethrow_exception(failure);
 }
 
-QsaCache& Resources::pool(std::uint32_t index) {
+context::ExecutionTableStorage& Resources::pool_tables(std::uint32_t index) {
     if (index >= pool_count()) throw std::out_of_range("Qwen4 context pool");
-    return index == 0 ? *main : *mtp;
+    if (index == kMainKvPool) return main->kv_tables();
+    if (main->is_split() && index == kMainIndexerPool) return main->indexer_tables();
+    return mtp->tables();
 }
 
-const QsaCache& Resources::pool(std::uint32_t index) const {
+const context::ExecutionTableStorage& Resources::pool_tables(std::uint32_t index) const {
     if (index >= pool_count()) throw std::out_of_range("Qwen4 context pool");
-    return index == 0 ? *main : *mtp;
+    if (index == kMainKvPool) return main->kv_tables();
+    if (main->is_split() && index == kMainIndexerPool) return main->indexer_tables();
+    return mtp->tables();
 }
 
 Tensor Resources::tensor(const TensorRegion& region) { return region.bind(persistent()); }

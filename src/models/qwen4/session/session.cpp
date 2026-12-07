@@ -34,7 +34,7 @@ SessionImpl::SessionImpl(std::shared_ptr<const ModelDefinition> model, SessionPl
     }
     releases.reserve(shape.max_concurrency);
     for (std::uint16_t i = 0; i < pool_count(); ++i)
-        pools.push_back({{i}, i == 0 ? "main" : "mtp"});
+        pools.push_back({{i}, is_mtp_pool(i) ? "mtp" : (i == kMainKvPool ? "main_kv" : "main_indexer")});
 }
 
 SessionImpl::~SessionImpl() { cleanup(); }
@@ -207,9 +207,10 @@ std::uint32_t SessionImpl::unit_end(const Sequence& s, ExecutionUnitKind kind,
 
 void SessionImpl::settle(Sequence& s, context::ContextTransaction& transaction) {
     for (std::uint32_t i = 0; i < pool_count(); ++i) {
-        const auto frontier = i == 0 ? s.continuation.metadata.main_frontier
-                                     : s.continuation.metadata.mtp_frontier.value();
-        const auto retained = i == 0 ? s.recovery_peak : mtp_history_frontier(s.recovery_peak);
+        const bool mtp      = is_mtp_pool(i);
+        const auto frontier = mtp ? s.continuation.metadata.mtp_frontier.value()
+                                  : s.continuation.metadata.main_frontier;
+        const auto retained = mtp ? mtp_history_frontier(s.recovery_peak) : s.recovery_peak;
         directory.pool(i).histories().settle_growth(s.histories[i], frontier, retained,
                                                     transaction);
     }
@@ -233,9 +234,10 @@ WorkRow SessionImpl::work_row(const Sequence& s, std::uint32_t tokens) const {
     row.states     = selectors(s);
     row.main_table = directory.pool(0).histories().execution_row(s.histories[0].handle()).handle();
     const auto& m  = s.continuation.metadata;
-    if (pool_count() > 1) {
+    if (has_mtp()) {
+        const auto mp = mtp_pool_id();
         row.mtp_table =
-            directory.pool(1).histories().execution_row(s.histories[1].handle()).handle();
+            directory.pool(mp).histories().execution_row(s.histories[mp].handle()).handle();
         row.mtp_frontier = m.mtp_frontier.value();
     }
     row.main_frontier     = m.main_frontier;
@@ -271,10 +273,11 @@ void SessionImpl::prepare_write(Sequence& s, std::uint32_t end,
                                 context::ContextTransaction& transaction) {
     if (s.write_destination.valid()) transaction.retain(directory.states(), s.continuation.image);
     for (std::uint32_t i = 0; i < pool_count(); ++i) {
-        const auto begin = i == 0 ? s.continuation.metadata.main_frontier
-                                  : s.continuation.metadata.mtp_frontier.value();
+        const bool mtp   = is_mtp_pool(i);
+        const auto begin = mtp ? s.continuation.metadata.mtp_frontier.value()
+                               : s.continuation.metadata.main_frontier;
         directory.pool(i).histories().prepare_write(
-            s.histories[i], begin, i == 0 ? end : mtp_history_frontier(end), transaction);
+            s.histories[i], begin, mtp ? mtp_history_frontier(end) : end, transaction);
     }
 }
 
@@ -289,13 +292,15 @@ ContinuationMetadata SessionImpl::prepare_commit(Sequence& s, const WorkRow& row
             *metadata.ple_raw_tail = {tokens > 1 ? inputs[tokens - 2] : (*metadata.ple_raw_tail)[1],
                                       inputs[tokens - 1]};
         metadata.main_frontier = row.main_frontier + tokens;
-        if (pool_count() > 1) metadata.mtp_frontier = mtp_history_frontier(metadata.main_frontier);
+        if (has_mtp()) metadata.mtp_frontier = mtp_history_frontier(metadata.main_frontier);
     }
     const auto peak = retain_recovery ? s.recovery_peak : 0;
-    for (std::uint32_t i = 0; i < pool_count(); ++i)
+    for (std::uint32_t i = 0; i < pool_count(); ++i) {
+        const bool mtp = is_mtp_pool(i);
         directory.pool(i).histories().prepare_commit(
-            s.histories[i], i ? *metadata.mtp_frontier : metadata.main_frontier,
-            i ? mtp_history_frontier(peak) : peak, transaction);
+            s.histories[i], mtp ? *metadata.mtp_frontier : metadata.main_frontier,
+            mtp ? mtp_history_frontier(peak) : peak, transaction);
+    }
     return metadata;
 }
 

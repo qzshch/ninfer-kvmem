@@ -82,7 +82,7 @@ void SessionImpl::prepare_binding_resources(context::ContextReservation& reserve
         migration.add_binding(pool,
                               directory.pool(pool).histories().prepare_binding(
                                   prefix, prefix ? prefix->frontier() : 0,
-                                  pool ? mtp_history_frontier(bind.peak) : bind.peak, bind.lane,
+                                  is_mtp_pool(pool) ? mtp_history_frontier(bind.peak) : bind.peak, bind.lane,
                                   reserved.take(bind.history_targets[pool]), bind.consume_source));
     }
     if (bind.state_action == StateBindingAction::Move) return;

@@ -75,33 +75,41 @@ void reclaim(q4::detail::SessionImpl& p, Executor& executor) {
     };
     const auto empty_device = live_bytes(ContextMemoryDomain::Device);
     const auto empty_host   = live_bytes(ContextMemoryDomain::Host);
-    std::array<context::HistoryOwner, 2> owners;
+    const auto pool_count = static_cast<std::uint16_t>(p.directory.pool_count());
+    const auto pool_frontier = [&](std::uint16_t pool, std::uint32_t f) {
+        return p.is_mtp_pool(pool) ? (f - 1) : f;
+    };
+    std::array<context::HistoryOwner, q4::kMaxQsaPools> owners;
     {
         auto bindings = p.directory.begin_transaction();
         context::ContextDemand demand;
-        std::array<context::ContextDemandId, 2> targets;
-        for (std::uint16_t pool = 0; pool < 2; ++pool) {
+        std::array<context::ContextDemandId, q4::kMaxQsaPools> targets;
+        for (std::uint16_t pool = 0; pool < pool_count; ++pool) {
+            const auto f  = pool_frontier(pool, 256U);
             targets[pool] = demand.add_history(
-                pool, p.directory.pool(pool).histories().binding_demand(nullptr, 0, 256U - pool));
+                pool, p.directory.pool(pool).histories().binding_demand(nullptr, 0, f));
         }
         auto reserved = p.directory.reserve(demand);
         require(reserved && reserved.reservation->ready(), "history reservation failed");
-        for (std::uint16_t pool = 0; pool < 2; ++pool) {
+        for (std::uint16_t pool = 0; pool < pool_count; ++pool) {
+            const auto f = pool_frontier(pool, 256U);
             bindings.add_binding(
                 pool, p.directory.pool(pool).histories().prepare_binding(
-                          nullptr, 0, 256U - pool, 0, reserved.reservation->take(targets[pool])));
+                          nullptr, 0, f, 0, reserved.reservation->take(targets[pool])));
         }
         execute(executor, bindings);
-        for (std::uint16_t pool = 0; pool < 2; ++pool)
+        for (std::uint16_t pool = 0; pool < pool_count; ++pool)
             owners[pool] = bindings.binding(pool)->commit();
     }
     {
         auto writes = p.directory.begin_transaction();
-        for (std::uint16_t pool = 0; pool < 2; ++pool)
-            p.directory.pool(pool).histories().prepare_write(owners[pool], 0, 256U - pool, writes);
+        for (std::uint16_t pool = 0; pool < pool_count; ++pool)
+            p.directory.pool(pool).histories().prepare_write(owners[pool], 0,
+                                                             pool_frontier(pool, 256U), writes);
         execute(executor, writes);
-        for (std::uint16_t pool = 0; pool < 2; ++pool)
-            p.directory.pool(pool).histories().commit_frontier(owners[pool].handle(), 256U - pool);
+        for (std::uint16_t pool = 0; pool < pool_count; ++pool)
+            p.directory.pool(pool).histories().commit_frontier(owners[pool].handle(),
+                                                               pool_frontier(pool, 256U));
     }
     const auto add = [&](std::uint32_t frontier) {
         auto& states     = p.directory.states();
@@ -115,9 +123,9 @@ void reclaim(q4::detail::SessionImpl& p, Executor& executor) {
         (void)initialization.state_destination().release();
         states.freeze(*image);
         std::vector<context::HistoryPrefix> prefixes;
-        for (std::uint16_t pool = 0; pool < 2; ++pool)
+        for (std::uint16_t pool = 0; pool < pool_count; ++pool)
             prefixes.push_back(p.directory.pool(pool).histories().retain_prefix(
-                owners[pool].handle(), frontier - pool));
+                owners[pool].handle(), pool_frontier(pool, frontier)));
         models::qwen::PreparedPromptData prompt;
         prompt.token_ids.resize(frontier, 1);
         prompt.token_types.resize(frontier);

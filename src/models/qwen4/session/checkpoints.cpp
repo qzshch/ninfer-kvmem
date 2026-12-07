@@ -30,7 +30,7 @@ std::optional<CheckpointHandle> SessionImpl::detach(Sequence& s, runtime::Checkp
     for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool)
         prefixes.push_back(directory.pool(pool).histories().retain_prefix(
             s.histories[pool].handle(),
-            pool == 0 ? f : s.continuation.metadata.mtp_frontier.value()));
+            is_mtp_pool(pool) ? s.continuation.metadata.mtp_frontier.value() : f));
     auto& states     = directory.states();
     const auto image = s.continuation.image;
     if (states.role(image) == context::StateRole::ActiveMutable) states.freeze(image);
@@ -291,9 +291,9 @@ runtime::ContextStart Session::start_capture(SequenceHandle h) {
         std::vector<context::HistoryPrefix> prefixes;
         for (std::uint16_t pool = 0; pool < p.directory.pool_count(); ++pool)
             prefixes.push_back(p.directory.pool(pool).histories().retain_prefix(
-                s.histories[pool].handle(), pool == 0
-                                                ? s.continuation.metadata.main_frontier
-                                                : s.continuation.metadata.mtp_frontier.value()));
+                s.histories[pool].handle(), p.is_mtp_pool(pool)
+                                                ? s.continuation.metadata.mtp_frontier.value()
+                                                : s.continuation.metadata.main_frontier));
         context::prepare_capture_state(migration, p.directory.states(), s.continuation.image,
                                        reservation.host);
         if (const auto& group = p.plan.draft_context;
@@ -349,8 +349,9 @@ std::vector<PauseOption> Session::pause_options(SequenceHandle h) const {
                     p.directory.state_release(image).replicas(context::ContextMemory::Device));
             for (std::uint32_t pool = 0; pool < p.pool_count(); ++pool) {
                 const auto& storage = p.directory.pool(pool);
-                const auto frontier = pool == 0 ? s.continuation.metadata.main_frontier
-                                                : s.continuation.metadata.mtp_frontier.value();
+                const auto frontier = p.is_mtp_pool(pool)
+                                          ? s.continuation.metadata.mtp_frontier.value()
+                                          : s.continuation.metadata.main_frontier;
                 for (std::uint32_t i = 0; i < context::kv_pages_for_frontier(frontier); ++i) {
                     const auto page =
                         storage.histories().logical_page(s.histories[pool].handle(), i);

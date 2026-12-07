@@ -222,7 +222,8 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
             if (row.states.empty() || !row.main_table.valid() || row.main_table.pool_id != 0)
                 throw std::invalid_argument("Qwen4 work has invalid context selectors");
             if (mtp) {
-                if (!row.mtp_table.valid() || row.mtp_table.pool_id != 1 ||
+                if (!row.mtp_table.valid() ||
+                    (row.mtp_table.pool_id != 1 && row.mtp_table.pool_id != 2) ||
                     row.mtp_frontier != (row.main_frontier ? row.main_frontier - 1 : 0))
                     throw std::invalid_argument("Qwen4 work has an unaligned MTP history");
             } else if (row.mtp_table.valid() || row.mtp_frontier)

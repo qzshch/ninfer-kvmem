@@ -3,6 +3,7 @@
 #include "models/qwen4/session/session.h"
 #include "models/common/speculative/round_plan.h"
 #include "models/qwen4/state/continuation.h"
+#include "models/qwen4/state/kv_cache.h"
 #include "models/qwen4/definition.h"
 #include "models/common/context/snapshot.h"
 #include "models/common/context/prefix.h"
@@ -85,7 +86,7 @@ struct Sequence {
     context::PrefixBuilder prefix;
     Continuation continuation;
     Image write_destination;
-    std::array<context::HistoryOwner, 2> histories;
+    std::array<context::HistoryOwner, kMaxQsaPools> histories;
     Phase phase = Phase::Prefill, resume_phase = Phase::Active;
     std::uint32_t reused = 0, replay_target = 0, recovery_peak = 0;
     std::optional<ExecutionUnit> permit;
@@ -121,12 +122,12 @@ struct Demotion {
     const SessionImpl* owner = nullptr;
     std::vector<Image> images;
     std::vector<std::uint64_t> image_epochs;
-    std::array<std::vector<context::PageId>, 2> pages;
-    std::array<std::vector<PageVersion>, 2> page_versions;
+    std::array<std::vector<context::PageId>, kMaxQsaPools> pages;
+    std::array<std::vector<PageVersion>, kMaxQsaPools> page_versions;
     std::vector<CheckpointHandle> records;
 
     [[nodiscard]] bool empty() const {
-        return images.empty() && pages[0].empty() && pages[1].empty();
+        return images.empty() && pages[0].empty() && pages[1].empty() && pages[2].empty();
     }
 };
 
@@ -147,7 +148,7 @@ struct BindOperation {
     StateBindingAction state_action = StateBindingAction::Root;
     bool consume_source             = false;
     context::ContextDemandId state_target;
-    std::array<context::ContextDemandId, 2> history_targets;
+    std::array<context::ContextDemandId, kMaxQsaPools> history_targets;
 };
 
 struct BindingPlan {
@@ -266,6 +267,13 @@ public:
     [[nodiscard]] runtime::ExecutionMember member(const Sequence&) const;
     [[nodiscard]] StateBindings selectors(const Sequence&) const;
     [[nodiscard]] std::uint32_t pool_count() const noexcept;
+    [[nodiscard]] bool has_mtp() const noexcept {
+        return shape.speculative == SpeculativeBackend::Mtp && pool_count() > 1;
+    }
+    [[nodiscard]] std::uint32_t mtp_pool_id() const noexcept { return pool_count() - 1; }
+    [[nodiscard]] bool is_mtp_pool(std::uint32_t pool) const noexcept {
+        return has_mtp() && pool == mtp_pool_id();
+    }
     [[nodiscard]] std::uint32_t window_end(const Sequence&, std::uint32_t begin,
                                            std::uint32_t end) const;
     [[nodiscard]] std::uint32_t unit_end(const Sequence&, ExecutionUnitKind, std::uint32_t) const;
