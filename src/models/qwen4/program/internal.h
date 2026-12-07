@@ -62,6 +62,7 @@ struct ComputeFrame {
     std::optional<ple::Ticket> ple;
     std::optional<VerifyRound> verify;
     std::optional<PackedPrefill> packed;
+    std::vector<QsaWriteWindow> kvmem_writes;
     std::unique_ptr<execution::TextRun> run;
     models::TargetGraphBody* graph = nullptr;
     std::optional<speculative::RoundRoute> graph_route;

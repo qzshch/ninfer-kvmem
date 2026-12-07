@@ -84,6 +84,7 @@ public:
     std::optional<vision::Storage> vision;
     MemoryArena workspace;
     std::unique_ptr<StateViews> states;
+    std::unique_ptr<QsaKvMem> kvmem;
     std::unique_ptr<QsaCache> main, mtp;
     std::unique_ptr<context::ContextStorage> context;
     std::unique_ptr<context::ContextMigration> compute_actions, context_actions;

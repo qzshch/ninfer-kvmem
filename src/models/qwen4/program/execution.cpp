@@ -370,6 +370,33 @@ void RankProgramImpl::prepare_main() {
     }
     if (!f.sequence) gpu_timer.begin_target();
     const auto records = f.sequence ? Resources::MainRecords{} : resources.main_records(t, batch);
+    f.kvmem_writes.clear();
+    if (resources.kvmem) {
+        if (f.packed) {
+            f.kvmem_writes.reserve(f.packed->segments.size());
+            for (auto m : f.packed->segments) {
+                const auto& r = f.rows[m];
+                f.kvmem_writes.push_back({static_cast<std::int32_t>(r.main_table.index),
+                                          r.main_frontier,
+                                          r.main_frontier + static_cast<std::uint32_t>(r.ids.size())});
+            }
+        } else if (f.verify) {
+            f.kvmem_writes.reserve(f.rows.size());
+            for (std::size_t b = 0; b < f.rows.size(); ++b) {
+                const auto& r = f.rows[b];
+                f.kvmem_writes.push_back({static_cast<std::int32_t>(r.main_table.index),
+                                          r.main_frontier,
+                                          r.main_frontier + f.verify->extents[b] + 1U});
+            }
+        } else {
+            f.kvmem_writes.reserve(f.rows.size());
+            for (const auto& r : f.rows) {
+                f.kvmem_writes.push_back({static_cast<std::int32_t>(r.main_table.index),
+                                          r.main_frontier,
+                                          r.main_frontier + static_cast<std::uint32_t>(r.ids.size())});
+            }
+        }
+    }
     const execution::TextExecution execution{resources.workspace,
                                              *resources.states,
                                              *resources.main,
@@ -380,7 +407,9 @@ void RankProgramImpl::prepare_main() {
                                              parallel ? &*parallel : nullptr,
                                              parallel ? ple_driver.collective_ready() : nullptr,
                                              f.conditioning,
-                                             f.features};
+                                             f.features,
+                                             resources.kvmem.get(),
+                                             f.kvmem_writes};
     execution::StateUpdate update = execution::StepUpdate{};
     if (f.verify)
         update.emplace<execution::VerifyRecords>(resources.replay(t).records);

@@ -4,7 +4,9 @@
 #include "models/qwen4/execution/parameters.h"
 #include "models/qwen4/execution/workspace.h"
 
+#include "models/qwen4/state/qsa_kvmem.h"
 #include <functional>
+#include <span>
 
 namespace ninfer::models::qwen4::execution {
 
@@ -21,11 +23,9 @@ struct QsaReadout {
     [[nodiscard]] ops::OpGraphProfile attention_profile(ops::ContextBucket, int sms) const;
     void indexer(ops::ContextBucket, CudaExecutionView) const;
     void attention(ops::ContextBucket, CudaExecutionView) const;
-    void execute(ops::ContextBucket, MemoryArena&, CudaExecutionView) const;
-
-private:
     void indexer(ops::ContextBucket, MemoryArena&, CudaExecutionView) const;
     void attention(ops::ContextBucket, MemoryArena&, CudaExecutionView) const;
+    void execute(ops::ContextBucket, MemoryArena&, CudaExecutionView) const;
 };
 
 using QsaSubmit = std::function<void(const QsaReadout&)>;
@@ -35,7 +35,9 @@ public:
     QsaRun(const Tensor&, const QsaConfig&, const QsaParameters&, BatchView,
            ops::QsaTailStateView before, std::optional<ops::QsaTailStateView> after,
            ops::QsaCacheView, ops::QsaRawRecordWriteView, Tensor output, MemoryArena&,
-           CudaExecutionView, const PackedPrefillState* = nullptr);
+           CudaExecutionView, const PackedPrefillState* = nullptr,
+           QsaKvMem* kvmem = nullptr, std::uint32_t qsa_layer = 0,
+           std::span<const QsaWriteWindow> write_windows = {});
     void prepare();
     [[nodiscard]] QsaReadout readout(ops::ContextBucketRange);
     void finish();
@@ -55,6 +57,9 @@ private:
     MemoryArena& arena_;
     CudaExecutionView cuda_;
     const PackedPrefillState* packed_;
+    QsaKvMem* kvmem_ = nullptr;
+    std::uint32_t qsa_layer_ = 0;
+    std::span<const QsaWriteWindow> write_windows_;
     MemoryArena::Scope scope_;
     workspace::QsaBuffers buffers_;
 };

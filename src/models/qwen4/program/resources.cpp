@@ -52,7 +52,16 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
     copy_bytes_async(plan.persistent.buffers.host_region.bind(backing), ingress_.span(),
                      device.execution_view());
     states = std::make_unique<StateViews>(context_.span(), plan.persistent.state);
-    main   = std::make_unique<QsaCache>(context_.span(), backing, plan.persistent.main);
+    if (plan.kvmem.enabled) {
+        kvmem = std::make_unique<QsaKvMem>(device, plan.persistent.main,
+                                           plan.kvmem.hot_vram_bytes,
+                                           plan.kvmem.host_kv_bytes);
+        main  = std::make_unique<QsaCache>(kvmem->hot_vram(), context_.span(), backing,
+                                           plan.persistent.main);
+        kvmem->bind_tables(main->kv_tables());
+    } else {
+        main = std::make_unique<QsaCache>(context_.span(), backing, plan.persistent.main);
+    }
     if (plan.persistent.mtp)
         mtp = std::make_unique<QsaCache>(context_.span(), backing, *plan.persistent.mtp);
     std::vector<context::ContextTableStorage> pools;
@@ -60,7 +69,7 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
     const auto host_arena = host_context_pageable_.size() ? host_context_pageable_.span()
                                                           : host_context_.span();
     context = std::make_unique<context::ContextStorage>(context_.span(), host_arena, pools,
-                                                        p.profile->local.rank);
+                                                        p.profile->local.rank, kvmem.get());
     const auto mapping_elements = plan.pinned_context_bytes() / 2 / sizeof(std::int64_t);
     compute_actions             = std::make_unique<context::ContextMigration>(
         device, *context, device.execution_view(), mapping_elements);

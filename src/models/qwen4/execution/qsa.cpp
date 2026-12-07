@@ -9,9 +9,12 @@ namespace ninfer::models::qwen4::execution {
 QsaRun::QsaRun(const Tensor& input, const QsaConfig& c, const QsaParameters& p, BatchView batch,
                ops::QsaTailStateView before, std::optional<ops::QsaTailStateView> after,
                ops::QsaCacheView cache, ops::QsaRawRecordWriteView records, Tensor output,
-               MemoryArena& arena, CudaExecutionView cuda, const PackedPrefillState* packed)
+               MemoryArena& arena, CudaExecutionView cuda, const PackedPrefillState* packed,
+               QsaKvMem* kvmem, std::uint32_t qsa_layer,
+               std::span<const QsaWriteWindow> write_windows)
     : input_(input), output_(output), config_(c), parameters_(p), batch_(batch), before_(before),
       after_(after), cache_(cache), records_(records), arena_(arena), cuda_(cuda), packed_(packed),
+      kvmem_(kvmem), qsa_layer_(qsa_layer), write_windows_(write_windows),
       scope_(arena.scope()), buffers_(workspace::qsa(arena, c, batch.tokens * batch.batch)) {}
 
 void QsaRun::prepare() {
@@ -46,6 +49,9 @@ void QsaRun::prepare() {
     const ops::QsaProjectionView projected{query, buffers_.key.view({d, kh, t, b}),
                                            buffers_.value.view({d, kh, t, b}), index_query,
                                            buffers_.index_key.view({ik, t, b})};
+    if (kvmem_ && !write_windows_.empty()) {
+        kvmem_->prepare_write_pages(qsa_layer_, write_windows_, cuda_);
+    }
     if (packed_) {
         auto scratch = arena_.scope();
         ops::qsa_prepare_update(
@@ -152,6 +158,7 @@ void QsaRun::execute(const QsaSubmit& submit) {
             auto scratch = arena_.scope();
             ops::qsa_indexer(call.index_query, call.index, batch, bucket, arena_, selected, cuda_);
         }
+        if (kvmem_) kvmem_->materialize_ragged(qsa_layer_, selected, packed_->ragged, batch_.table_rows, cuda_);
         {
             auto scratch = arena_.scope();
             ops::qsa_sparse_gqa(call.query, call.gate, call.cache, batch, selected, bucket, arena_,
@@ -163,7 +170,14 @@ void QsaRun::execute(const QsaSubmit& submit) {
         submit(readout(ops::ContextBucketRange::through(pages * kPagedKVPageSize)));
     } else {
         const auto bucket = ops::select_context_bucket(std::max(1U, batch_.max_visible_tokens));
-        bind_readout().execute(bucket, arena_, cuda_);
+        const auto call   = bind_readout();
+        if (kvmem_) {
+            call.indexer(bucket, arena_, cuda_);
+            kvmem_->materialize(qsa_layer_, call.selection, call.batch, cuda_);
+            call.attention(bucket, arena_, cuda_);
+        } else {
+            call.execute(bucket, arena_, cuda_);
+        }
     }
     finish();
 }

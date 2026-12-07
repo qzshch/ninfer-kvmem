@@ -4,6 +4,7 @@
 #include "models/qwen4/execution/workspace.h"
 #include "models/qwen4/state/state_image.h"
 #include "models/qwen4/state/kv_cache.h"
+#include "models/qwen4/state/qsa_kvmem.h"
 #include "models/qwen4/program/buffers.h"
 #include "models/qwen4/ple/prepare.h"
 #include "models/qwen4/ple/upload.h"
@@ -42,6 +43,7 @@ struct ExecutionPlan {
     runtime::ContextCapacityResolution capacity;
     std::uint32_t checkpoint_interval = 8192;
     bool graph_probe                  = false;
+    QsaKvMemConfig kvmem{};
 
     [[nodiscard]] std::size_t device_bytes() const;
 

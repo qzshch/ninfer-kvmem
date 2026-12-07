@@ -23,6 +23,8 @@ struct TextExecution {
     const CudaCompletionEvent* first_collective_ready = nullptr;
     Tensor conditioning;
     Tensor features;
+    QsaKvMem* kvmem = nullptr;
+    std::span<const QsaWriteWindow> write_windows;
 };
 
 // Activations stay live across the Host PLE handoff. All borrowed views follow the Program's

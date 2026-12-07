@@ -34,30 +34,35 @@ SessionPlan plan_session(const ExecutionPlan& execution) {
     const auto states = count(capacity / image.image_bytes + execution.shape.max_concurrency * 2);
     const auto histories =
         count(std::uint64_t(states) + 3ULL * execution.shape.max_concurrency + 2);
+    const auto kvmem_bytes = execution.kvmem.enabled ? execution.kvmem.host_kv_bytes : 0ULL;
     plan.context.ranks.push_back(
-        {rank, execution.capacity.device_bytes, execution.host_context_bytes});
+        {rank, execution.capacity.device_bytes, execution.host_context_bytes, kvmem_bytes});
     plan.context.state = {states, {{0, {{rank, image.image_bytes, image.alignment}}}}};
     const auto add_pool = [&](std::size_t page_bytes, std::size_t alignment,
-                              const KVExecutionTableLayout& table) {
+                              const KVExecutionTableLayout& table, bool kvmem_backed) {
+        const auto pool_cap =
+            kvmem_backed ? (kvmem_bytes + execution.host_context_bytes) : capacity;
         plan.context.pools.push_back({
             .pool_id = count(plan.context.pools.size()),
             .logical_pages =
-                count(capacity / page_bytes + execution.shape.max_concurrency * 2),
+                count(pool_cap / page_bytes + execution.shape.max_concurrency * 2),
             .histories     = histories,
             .page_capacity = table.spec.logical_page_capacity,
             .table_rows    = static_cast<std::uint32_t>(table.spec.table_rows),
             .parts         = {{rank, {page_bytes, alignment}}},
+            .kvmem_backed  = kvmem_backed,
         });
     };
     add_pool(execution.persistent.main.record_bytes, execution.persistent.main.record_alignment,
-             execution.persistent.main.tables);
+             execution.persistent.main.tables, execution.kvmem.enabled);
     if (execution.persistent.main.split)
         add_pool(execution.persistent.main.indexer_pages.page_bytes,
                  execution.persistent.main.indexer_pages.alignment,
-                 execution.persistent.main.indexer_tables);
+                 execution.persistent.main.indexer_tables, false);
     if (execution.persistent.mtp)
         add_pool(execution.persistent.mtp->record_bytes,
-                 execution.persistent.mtp->record_alignment, execution.persistent.mtp->tables);
+                 execution.persistent.mtp->record_alignment, execution.persistent.mtp->tables,
+                 false);
     plan.context.metadata_budget_bytes = execution.capacity.metadata_budget_bytes;
     if (plan.context.metadata_budget_bytes)
         for (auto& pool : plan.context.pools)
@@ -83,7 +88,8 @@ runtime::ContextMetadataPlan session_metadata_plan(const ExecutionPlan& executio
         for (std::uint32_t i = 0; i < ranks; ++i) pool.parts.push_back({i, part.record});
     }
     for (std::uint32_t i = 0; i < ranks; ++i) {
-        schema.ranks.push_back({i, 0, i == rank ? local_rank.host_bytes : 0});
+        schema.ranks.push_back({i, 0, i == rank ? local_rank.host_bytes : 0,
+                                i == rank ? local_rank.kvmem_bytes : 0});
         schema.state.layouts.front().parts.push_back(
             {i, state_part.image_bytes, state_part.alignment});
     }

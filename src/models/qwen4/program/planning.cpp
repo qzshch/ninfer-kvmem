@@ -76,6 +76,8 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
         (o.max_concurrency != 1 || o.enable_vision ||
          o.speculative.backend != SpeculativeBackend::None))
         throw std::invalid_argument("scoring requires normalized single-lane text options");
+    if (qsa_kvmem_config_from_env().enabled && o.purpose == EnginePurpose::Generation)
+        o.use_cuda_graph = false;
     if (!o.prefill_chunk) o.prefill_chunk = profile.config.text.is_moe() ? 4096 : 1024;
     if (o.prefill_chunk % 128)
         throw std::invalid_argument("prefill chunk must be a multiple of 128");
@@ -138,6 +140,9 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     if (out.profile->local.size > 1 && o.context_cache.host_capacity_bytes.value_or(0)) {
         throw std::invalid_argument("Qwen4 distributed context uses device-resident storage");
     }
+    out.kvmem = (out.profile->local.size == 1 && o.purpose == EnginePurpose::Generation)
+                    ? qsa_kvmem_config_from_env()
+                    : QsaKvMemConfig{};
     out.host_context_bytes =
         out.profile->local.size > 1
             ? 0
@@ -189,7 +194,8 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
 }
 
 std::size_t ExecutionPlan::device_bytes() const {
-    return capacity.device_bytes + persistent.bytes + workspace.bytes + ple_upload.device_bytes +
+    return capacity.device_bytes + (kvmem.enabled ? kvmem.hot_vram_bytes : 0ULL) +
+           persistent.bytes + workspace.bytes + ple_upload.device_bytes +
            (workspace.vision ? workspace.vision->output_bytes : 0) +
            (moe ? moe->description().device_bytes : 0);
 }
@@ -223,7 +229,8 @@ std::size_t ExecutionPlan::host_reservation_bytes() const {
     const auto expert =
         moe ? moe->description().bridge_pinned_bytes + moe->description().cpu_workspace_bytes : 0;
     const std::size_t bounce_bytes =
-        host_context_bytes ? (2ULL * 2ULL * (16ULL << 20)) : 0ULL;
+        (host_context_bytes ? (2ULL * 2ULL * (16ULL << 20)) : 0ULL) +
+        (kvmem.enabled ? (kvmem.host_kv_bytes + (32ULL << 20)) : 0ULL);
     return host_context_bytes + bounce_bytes + pinned_draft_bytes + ple_prepare_bytes +
            ple_upload.ordinary_host_bytes + ple_upload.pinned_host_bytes + pinned_io_bytes +
            pinned_output_bytes + pinned_sampling_bytes + pinned_ple_handoff_bytes +
@@ -240,8 +247,9 @@ runtime::ContextCapacityPlan capacity_plan(const ExecutionPlan& base, const Engi
     runtime::ContextCapacityPlan plan;
     const auto& state = base.persistent.state.images;
     plan.records.push_back({state.image_bytes, state.alignment});
-    plan.records.push_back(
-        {base.persistent.main.record_bytes, base.persistent.main.record_alignment});
+    if (!base.kvmem.enabled)
+        plan.records.push_back(
+            {base.persistent.main.record_bytes, base.persistent.main.record_alignment});
     if (base.persistent.main.split)
         plan.records.push_back({base.persistent.main.indexer_pages.page_bytes,
                                 base.persistent.main.indexer_pages.alignment});
@@ -254,7 +262,7 @@ runtime::ContextCapacityPlan capacity_plan(const ExecutionPlan& base, const Engi
         runtime::ContextStartupWorkingSet set{std::move(name)};
         std::size_t idx = 0;
         set.records.push_back({geometry.spec_classes[idx++], states});
-        set.records.push_back({geometry.spec_classes[idx++], main});
+        if (!base.kvmem.enabled) set.records.push_back({geometry.spec_classes[idx++], main});
         if (base.persistent.main.split) set.records.push_back({geometry.spec_classes[idx++], main});
         if (base.persistent.mtp) set.records.push_back({geometry.spec_classes[idx++], mtp});
         return set;
