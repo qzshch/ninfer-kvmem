@@ -143,8 +143,12 @@ struct PhysicalReclaim {
             };
 
             std::vector<PageOwners> owners(pages.capacity());
+            std::vector<std::uint32_t> touched;
+            touched.reserve(pages.occupied());
+            std::vector<PageId> interval_pages;
             std::vector<std::vector<std::uint32_t>> holder_sets;
             std::unordered_map<std::uint64_t, std::uint32_t> merged_sets;
+            merged_sets.reserve(256);
             for (const auto& history : histories_by_id) {
                 if (history.holders.empty()) continue;
                 std::vector<std::uint32_t> boundaries{0};
@@ -164,15 +168,18 @@ struct PhysicalReclaim {
                     const auto last_owner = holders.back();
                     const auto set        = static_cast<std::uint32_t>(holder_sets.size());
                     holder_sets.push_back(std::move(holders));
-                    for (auto position = begin; position < end; ++position) {
-                        const auto page  = histories.logical_page(history.handle, position);
-                        const auto index = pages.descriptor_index(page);
+                    histories.copy_logical_pages(history.handle, begin, end, interval_pages);
+                    for (std::uint32_t offset = 0; offset < interval_pages.size(); ++offset) {
+                        const auto position = begin + offset;
+                        const auto page     = interval_pages[offset];
+                        const auto index    = page.index;
                         if (owners.size() <= index) owners.resize(std::size_t(index) + 1);
                         auto& entry  = owners[index];
                         entry.handle = page;
-                        if (entry.holders == none)
+                        if (entry.holders == none) {
                             entry.holders = set;
-                        else {
+                            touched.push_back(index);
+                        } else {
                             const auto key       = (std::uint64_t(entry.holders) << 32) | set;
                             auto [merged, added] = merged_sets.try_emplace(key, holder_sets.size());
                             if (added) {
@@ -199,9 +206,8 @@ struct PhysicalReclaim {
                 if (group.pages.size() < pools.size()) group.pages.resize(pools.size());
                 cohort_for_set[s] = &group;
             }
-            for (std::uint32_t i = 0; i < owners.size(); ++i) {
+            for (const auto i : touched) {
                 const auto& entry = owners[i];
-                if (entry.holders == none) continue;
                 auto* group = cohort_for_set[entry.holders];
                 if (!group) continue;
                 const bool released = i < releasable.size() && releasable[i];

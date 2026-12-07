@@ -313,6 +313,8 @@ public:
     [[nodiscard]] std::int32_t bound_row(HistoryId history) const;
     [[nodiscard]] const RowLease& execution_row(HistoryId history) const;
     [[nodiscard]] PageId logical_page(HistoryId history, std::uint32_t index) const;
+    void copy_logical_pages(HistoryId history, std::uint32_t begin, std::uint32_t end,
+                            std::vector<PageId>& out) const;
     [[nodiscard]] ContextRecordBinding physical_page(HistoryId history, std::uint32_t index,
                                                      std::uint32_t rank) const;
     [[nodiscard]] std::span<const std::uint32_t> placement(HistoryId history) const;

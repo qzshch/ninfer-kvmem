@@ -806,6 +806,27 @@ PageId HistoryDirectory::logical_page(HistoryId h, std::uint32_t index) const {
     return membership(history, index);
 }
 
+void HistoryDirectory::copy_logical_pages(HistoryId h, std::uint32_t begin, std::uint32_t end,
+                                          std::vector<PageId>& out) const {
+    out.clear();
+    if (begin >= end) return;
+    const auto& history = require(h);
+    if (end > history.page_count) throw std::out_of_range("KV block range is outside history");
+    out.reserve(end - begin);
+    const auto pid = pages_->pool_id();
+    std::uint32_t pos = begin;
+    while (pos < end) {
+        const auto chunk_idx = pos / kChunkPages;
+        const auto off       = pos % kChunkPages;
+        const auto take      = std::min<std::uint32_t>(end - pos, kChunkPages - off);
+        const auto* src      = history.directory[chunk_idx]->pages.data() + off;
+        for (std::uint32_t j = 0; j < take; ++j) {
+            out.push_back({pid, src[j].index, src[j].generation});
+        }
+        pos += take;
+    }
+}
+
 ContextRecordBinding HistoryDirectory::physical_page(HistoryId h, std::uint32_t index,
                                                      std::uint32_t rank) const {
     return pages_->physical(logical_page(h, index), rank);
@@ -1074,7 +1095,10 @@ HistoryDirectory::released_pages(std::span<const HistoryPrefix* const> removed) 
         return a.frontier > b.frontier;
     });
 
-    std::vector<PageId> candidates;
+    std::vector<std::uint32_t> counts(pages_->capacity(), 0);
+    std::vector<PageId> unique_candidates;
+    unique_candidates.reserve(pages_->occupied());
+    const auto pid = pages_->pool_id();
     for (std::size_t g_begin = 0; g_begin < grouped.size();) {
         auto g_end = g_begin + 1;
         while (g_end < grouped.size() &&
@@ -1099,25 +1123,30 @@ HistoryDirectory::released_pages(std::span<const HistoryPrefix* const> removed) 
                     break;
                 }
             }
-            for (auto i = page_count(retained); i < history.page_count; ++i) {
-                const auto page = membership(history, i);
-                (void)pages_->descriptor_index(page);
-                candidates.push_back(page);
+            std::uint32_t idx = page_count(retained);
+            while (idx < history.page_count) {
+                const auto chunk_idx = idx / kChunkPages;
+                const auto off       = idx % kChunkPages;
+                const auto take =
+                    std::min<std::uint32_t>(history.page_count - idx, kChunkPages - off);
+                const auto* src = history.directory[chunk_idx]->pages.data() + off;
+                for (std::uint32_t j = 0; j < take; ++j) {
+                    const auto pi = src[j].index;
+                    if (pi >= counts.size()) counts.resize(std::size_t(pi) + 1, 0);
+                    if (counts[pi]++ == 0)
+                        unique_candidates.push_back({pid, pi, src[j].generation});
+                }
+                idx += take;
             }
         }
         g_begin = g_end;
     }
     std::vector<PageId> result;
-    std::sort(candidates.begin(), candidates.end(),
-              [](const auto a, const auto b) { return a.index < b.index; });
-    for (std::size_t begin = 0; begin < candidates.size();) {
-        auto end = begin + 1;
-        while (end < candidates.size() && candidates[end] == candidates[begin]) ++end;
-        const auto page = candidates[begin];
-        if (end - begin == pages_->history_references(page) &&
+    result.reserve(unique_candidates.size());
+    for (const auto page : unique_candidates) {
+        if (counts[page.index] == pages_->history_references(page) &&
             pages_->active_history_references(page) == 0 && pages_->source_pins(page) == 0)
             result.push_back(page);
-        begin = end;
     }
     return result;
 }
