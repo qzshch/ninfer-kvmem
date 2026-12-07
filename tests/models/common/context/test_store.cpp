@@ -776,6 +776,84 @@ void test_migration_state_fields(ninfer::DeviceContext& device) {
            "State field migration retained a reservation");
 }
 
+void test_pageable_host_bounce_roundtrip(ninfer::DeviceContext& device) {
+    namespace ctx = ninfer::models::context;
+    // Exercise > 2 x 16 MiB (40 MiB total: one 38 MiB contiguous record + 4 scattered 512 KiB pages)
+    // through ContextMigration with a pageable HostBuffer arena (M1 double-buffered bounce ring).
+    constexpr std::size_t kBigBytes  = 38ULL << 20;
+    constexpr std::size_t kPageBytes = 512ULL << 10;
+    constexpr std::size_t kPages     = 4;
+    constexpr std::size_t kArena     = kBigBytes + kPages * kPageBytes + (2ULL << 20);
+    ninfer::DeviceBuffer dev_arena(device.device(), kArena);
+    ninfer::HostBuffer host_arena(kArena, 4096);
+    ctx::ContextStorage storage(dev_arena.span(), host_arena.span(), {}, 0);
+    expect(!storage.host_pinned(), "pageable HostBuffer arena must report host_pinned() == false");
+    ctx::ContextMigration migration(device, storage, 64, 16);
+    expect(migration.pinned_bytes() >= 2 * ctx::ContextMigration::kBounceSlotBytes,
+           "pageable host ContextMigration must allocate 2x bounce ring");
+
+    // Fill pageable Host arena with deterministic pattern.
+    auto* host_u32 = static_cast<std::uint32_t*>(host_arena.data());
+    for (std::size_t i = 0; i < (kBigBytes + kPages * kPageBytes) / 4; ++i) {
+        host_u32[i] = static_cast<std::uint32_t>(i * 2654435761U ^ 0xA5A55A5AU);
+    }
+
+    // 1) H2D: Pageable Host -> Device (1x 38 MiB + 4x 512 KiB scattered).
+    ctx::ContextActions h2d;
+    h2d.operations.push_back(ctx::RecordCopy{
+        .source      = {ctx::ContextMemory::Host, 0, kBigBytes},
+        .destination = {ctx::ContextMemory::Device, 0, kBigBytes},
+        .resource    = {},
+        .image_count = 1,
+    });
+    for (std::size_t p = 0; p < kPages; ++p) {
+        const auto off = static_cast<std::int64_t>(kBigBytes + p * kPageBytes);
+        h2d.operations.push_back(ctx::RecordCopy{
+            .source      = {ctx::ContextMemory::Host, off, kPageBytes},
+            .destination = {ctx::ContextMemory::Device, off, kPageBytes},
+            .resource    = {ninfer::runtime::KvPoolId{0}},
+            .page_groups = 1,
+        });
+    }
+    migration.submit(h2d);
+    while (!migration.ready()) std::this_thread::yield();
+    const auto h2d_obs = migration.observations();
+    expect(!h2d_obs.empty(), "bounced H2D produced transfer observations");
+    migration.finish();
+
+    // 2) Clear Host arena, then D2H: Device -> Pageable Host.
+    std::memset(host_arena.data(), 0, kBigBytes + kPages * kPageBytes);
+    ctx::ContextActions d2h;
+    d2h.operations.push_back(ctx::RecordCopy{
+        .source      = {ctx::ContextMemory::Device, 0, kBigBytes},
+        .destination = {ctx::ContextMemory::Host, 0, kBigBytes},
+        .resource    = {},
+        .image_count = 1,
+    });
+    for (std::size_t p = 0; p < kPages; ++p) {
+        const auto off = static_cast<std::int64_t>(kBigBytes + p * kPageBytes);
+        d2h.operations.push_back(ctx::RecordCopy{
+            .source      = {ctx::ContextMemory::Device, off, kPageBytes},
+            .destination = {ctx::ContextMemory::Host, off, kPageBytes},
+            .resource    = {ninfer::runtime::KvPoolId{0}},
+            .page_groups = 1,
+        });
+    }
+    migration.submit(d2h);
+    while (!migration.ready()) std::this_thread::yield();
+    const auto d2h_obs = migration.observations();
+    expect(!d2h_obs.empty(), "bounced D2H produced transfer observations");
+    migration.finish();
+
+    // Verify bit-exact roundtrip across all 40 MiB.
+    std::size_t mismatches = 0;
+    for (std::size_t i = 0; i < (kBigBytes + kPages * kPageBytes) / 4; ++i) {
+        const auto expected = static_cast<std::uint32_t>(i * 2654435761U ^ 0xA5A55A5AU);
+        if (host_u32[i] != expected) { ++mismatches; break; }
+    }
+    expect(mismatches == 0, "pageable host 40 MiB double-buffered bounce roundtrip bit-exact");
+}
+
 } // namespace
 
 int main() {
@@ -798,6 +876,7 @@ int main() {
         test_physical_resource_accounting();
         test_state_store(device);
         test_migration_state_fields(device);
+        test_pageable_host_bounce_roundtrip(device);
         device.synchronize();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';

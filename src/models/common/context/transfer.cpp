@@ -3,7 +3,9 @@
 #include "distributed/communication.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <chrono>
 #include <exception>
 #include <string>
@@ -70,6 +72,11 @@ ContextMigration::ContextMigration(DeviceContext& device, ContextStorage& storag
 #endif
     } else if (!peer_members_.empty() || peer_staging_.bytes || peer_chunk_bytes_) {
         throw std::invalid_argument("Context peer resources require their communication group");
+    }
+    if (!storage.host_pinned()) {
+        bounce_ = PinnedHostBuffer(kBounceSlots * kBounceSlotBytes);
+        bounce_done_.reserve(kBounceSlots);
+        for (std::size_t i = 0; i < kBounceSlots; ++i) bounce_done_.emplace_back(device);
     }
     const auto capacity =
         copy_segment_capacity ? copy_segment_capacity : storage.copy_segment_capacity();
@@ -176,7 +183,7 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
     auto staging        = mapping_.span();
     std::size_t segment = 0;
     copies_.clear();
-    const auto flush = [&] {
+    const auto flush_copies = [&] {
         if (!copies_.size()) return;
         copies_.submit(execution);
         if (segment < segments_.size())
@@ -184,34 +191,180 @@ void ContextMigration::enqueue(const ContextActions& actions, CudaExecutionView 
                 static_cast<std::uint32_t>(copies_.size());
         copies_.clear();
     };
+
+    struct BounceH2dItem {
+        MemorySpan dst;
+        std::size_t bounce_offset = 0;
+    };
+    struct BounceD2hItem {
+        std::byte* host_dst       = nullptr;
+        std::size_t bounce_offset = 0;
+        std::size_t bytes         = 0;
+    };
+    std::size_t bounce_slot = 0;
+    std::size_t bounce_fill = 0;
+    std::array<bool, kBounceSlots> bounce_busy{};
+    std::vector<BounceH2dItem> h2d_cur;
+    std::vector<BounceD2hItem> d2h_cur;
+    std::array<std::vector<BounceD2hItem>, kBounceSlots> d2h_inflight;
+    enum class BounceMode { Idle, H2D, D2H };
+    BounceMode bounce_mode = BounceMode::Idle;
+
+    const auto bounce_span = [&](std::size_t slot) {
+        return bounce_.span().subspan(slot * kBounceSlotBytes, kBounceSlotBytes);
+    };
+    const auto drain_d2h_slot = [&](std::size_t slot) {
+        if (d2h_inflight[slot].empty()) return;
+        bounce_done_[slot].synchronize();
+        bounce_busy[slot] = false;
+        const auto* base  = static_cast<const std::byte*>(bounce_span(slot).data);
+        for (const auto& item : d2h_inflight[slot]) {
+            std::memcpy(item.host_dst, base + item.bounce_offset, item.bytes);
+        }
+        d2h_inflight[slot].clear();
+    };
+    const auto ensure_slot_free = [&](std::size_t slot) {
+        if (!d2h_inflight[slot].empty()) {
+            drain_d2h_slot(slot);
+        } else if (bounce_busy[slot]) {
+            bounce_done_[slot].synchronize();
+            bounce_busy[slot] = false;
+        }
+    };
+    const auto flush_h2d_slot = [&] {
+        if (h2d_cur.empty()) return;
+        const auto slot_mem = bounce_span(bounce_slot);
+        for (const auto& item : h2d_cur) {
+            const auto src = slot_mem.subspan(item.bounce_offset, item.dst.bytes);
+            if (!copies_.try_append(item.dst, src)) {
+                flush_copies();
+                if (!copies_.try_append(item.dst, src))
+                    throw std::logic_error("Bounced H2D copy cannot fit an empty batch");
+            }
+        }
+        flush_copies();
+        bounce_done_[bounce_slot].record(execution.stream());
+        bounce_busy[bounce_slot] = true;
+        h2d_cur.clear();
+        bounce_fill = 0;
+        bounce_slot = (bounce_slot + 1) % kBounceSlots;
+    };
+    const auto flush_d2h_slot = [&] {
+        if (d2h_cur.empty()) return;
+        flush_copies();
+        bounce_done_[bounce_slot].record(execution.stream());
+        bounce_busy[bounce_slot]  = true;
+        d2h_inflight[bounce_slot] = std::move(d2h_cur);
+        d2h_cur.clear();
+        bounce_fill = 0;
+        bounce_slot = (bounce_slot + 1) % kBounceSlots;
+        // Pipeline: drain the alternate slot while GPU executes current D2H DMA.
+        if (!d2h_inflight[bounce_slot].empty()) drain_d2h_slot(bounce_slot);
+    };
+    const auto drain_all_d2h = [&] {
+        if (!d2h_cur.empty()) flush_d2h_slot();
+        for (std::size_t s = 0; s < kBounceSlots; ++s) drain_d2h_slot(s);
+        if (bounce_mode == BounceMode::D2H) bounce_mode = BounceMode::Idle;
+    };
+    const auto flush_all = [&] {
+        if (bounce_mode == BounceMode::H2D) {
+            flush_h2d_slot();
+            bounce_mode = BounceMode::Idle;
+        } else if (bounce_mode == BounceMode::D2H) {
+            drain_all_d2h();
+        }
+        flush_copies();
+    };
+    const auto enqueue_bounced_h2d = [&](MemorySpan dst, ConstMemorySpan src) {
+        if (bounce_mode == BounceMode::D2H) drain_all_d2h();
+        if (bounce_mode != BounceMode::H2D) {
+            flush_copies();
+            bounce_mode = BounceMode::H2D;
+        }
+        const auto* src_bytes = static_cast<const std::byte*>(src.data);
+        auto* dst_bytes       = static_cast<std::byte*>(dst.data);
+        std::size_t remaining = src.bytes;
+        while (remaining) {
+            if (bounce_fill == 0) ensure_slot_free(bounce_slot);
+            const auto chunk = std::min(remaining, kBounceSlotBytes - bounce_fill);
+            auto* slot_ptr   = static_cast<std::byte*>(bounce_span(bounce_slot).data);
+            std::memcpy(slot_ptr + bounce_fill, src_bytes, chunk);
+            h2d_cur.push_back({MemorySpan{dst_bytes, chunk, dst.device}, bounce_fill});
+            bounce_fill += chunk;
+            src_bytes += chunk;
+            dst_bytes += chunk;
+            remaining -= chunk;
+            if (bounce_fill == kBounceSlotBytes) flush_h2d_slot();
+        }
+    };
+    const auto enqueue_bounced_d2h = [&](MemorySpan dst, ConstMemorySpan src) {
+        if (bounce_mode == BounceMode::H2D) {
+            flush_h2d_slot();
+            bounce_mode = BounceMode::Idle;
+        }
+        if (bounce_mode != BounceMode::D2H) {
+            flush_copies();
+            bounce_mode = BounceMode::D2H;
+        }
+        auto* dst_bytes       = static_cast<std::byte*>(dst.data);
+        const auto* src_bytes = static_cast<const std::byte*>(src.data);
+        std::size_t remaining = src.bytes;
+        while (remaining) {
+            if (bounce_fill == 0) ensure_slot_free(bounce_slot);
+            const auto chunk    = std::min(remaining, kBounceSlotBytes - bounce_fill);
+            const auto slot_dst = bounce_span(bounce_slot).subspan(bounce_fill, chunk);
+            const ConstMemorySpan dev_src{src_bytes, chunk, src.device};
+            if (!copies_.try_append(slot_dst, dev_src)) {
+                flush_copies();
+                if (!copies_.try_append(slot_dst, dev_src))
+                    throw std::logic_error("Bounced D2H copy cannot fit an empty batch");
+            }
+            d2h_cur.push_back({dst_bytes, bounce_fill, chunk});
+            bounce_fill += chunk;
+            dst_bytes += chunk;
+            src_bytes += chunk;
+            remaining -= chunk;
+            if (bounce_fill == kBounceSlotBytes) flush_d2h_slot();
+        }
+    };
+
     for (std::size_t i = 0; i < actions.operations.size(); ++i) {
         if (segment < segments_.size() && segments_[segment].begin == i) {
             segments_[segment].observed.work.copy_operations = 0;
             timers_[segment].start();
         }
         if (const auto* copy = std::get_if<RecordCopy>(&actions.operations[i])) {
-            if (!copies_.try_append(storage_->range(copy->destination),
-                                    storage_->range(copy->source))) {
-                flush();
-                if (!copies_.try_append(storage_->range(copy->destination),
-                                        storage_->range(copy->source))) {
-                    throw std::logic_error("Context copy cannot fit an empty batch");
+            const auto dst = storage_->range(copy->destination);
+            const auto src = storage_->range(copy->source);
+            if (src.device == Device::cpu() && !src.host_pinned && dst.device != Device::cpu()) {
+                enqueue_bounced_h2d(dst, src);
+            } else if (dst.device == Device::cpu() && !dst.host_pinned &&
+                       src.device != Device::cpu()) {
+                enqueue_bounced_d2h(dst, src);
+            } else {
+                if (bounce_mode != BounceMode::Idle) flush_all();
+                if (!copies_.try_append(dst, src)) {
+                    flush_copies();
+                    if (!copies_.try_append(dst, src)) {
+                        throw std::logic_error("Context copy cannot fit an empty batch");
+                    }
                 }
             }
         } else if (const auto* peer = std::get_if<PeerCopy>(&actions.operations[i])) {
-            flush();
+            flush_all();
             segments_[segment].observed.work.copy_operations += enqueue_peer(*peer, execution);
         } else {
-            flush();
+            flush_all();
             const auto consumed = storage_->execute(actions.operations[i], staging, execution);
             if (consumed) staging = staging.subspan(consumed);
         }
         if (segment < segments_.size() && segments_[segment].end == i + 1) {
-            flush();
+            flush_all();
             timers_[segment].record_stop();
             ++segment;
         }
     }
+    flush_all();
     completed_.record(execution.stream());
     fenced_ = true;
 }

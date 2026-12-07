@@ -73,27 +73,53 @@ std::size_t host_context_capacity(std::optional<std::size_t> requested, std::siz
 ExecutionTableStorage::ExecutionTableStorage(MemorySpan backing,
                                              const KVExecutionTableLayout& layout,
                                              MemorySpan context_arena, std::size_t record_bytes)
-    : spec_(layout.spec), page_offsets_(layout.page_offsets.bind(backing)),
-      context_arena_(context_arena), record_bytes_(record_bytes) {
+    : ExecutionTableStorage(backing, std::span<const KVExecutionTableLayout>(&layout, 1),
+                            context_arena, record_bytes, 0) {}
+
+ExecutionTableStorage::ExecutionTableStorage(
+    MemorySpan backing, std::span<const KVExecutionTableLayout> layer_layouts,
+    MemorySpan context_arena, std::size_t record_bytes, std::size_t layer_stride)
+    : context_arena_(context_arena), record_bytes_(record_bytes), layer_stride_(layer_stride) {
     validate_memory(context_arena_);
+    if (layer_layouts.empty()) {
+        throw std::invalid_argument("Execution table requires at least one layer");
+    }
+    spec_ = layer_layouts.front().spec;
     if (backing.device.type() != DeviceType::CUDA || backing.device != context_arena_.device) {
         throw std::invalid_argument("Execution tables require their Context arena's CUDA device");
     }
     if (record_bytes_ == 0 || record_bytes_ > context_arena_.bytes ||
         spec_.logical_page_capacity == 0 || spec_.logical_page_capacity > INT32_MAX ||
-        spec_.table_rows <= 0 || page_offsets_.dtype != DType::I64 ||
-        page_offsets_.ne[0] != static_cast<std::int32_t>(spec_.logical_page_capacity) ||
-        page_offsets_.ne[1] != spec_.table_rows || page_offsets_.ne[2] != 1 ||
-        page_offsets_.ne[3] != 1 || !page_offsets_.is_contiguous()) {
+        spec_.table_rows <= 0) {
         throw std::invalid_argument("Execution table layout has inconsistent geometry");
+    }
+    if (layer_layouts.size() > 1 &&
+        (layer_stride_ == 0 || layer_stride_ > record_bytes_ / layer_layouts.size())) {
+        throw std::invalid_argument("Execution table layer stride exceeds record size");
+    }
+    layer_tables_.reserve(layer_layouts.size());
+    for (const auto& layout : layer_layouts) {
+        if (layout.spec.logical_page_capacity != spec_.logical_page_capacity ||
+            layout.spec.table_rows != spec_.table_rows) {
+            throw std::invalid_argument("Execution table layer specs differ");
+        }
+        const auto tensor = layout.page_offsets.bind(backing);
+        if (tensor.dtype != DType::I64 ||
+            tensor.ne[0] != static_cast<std::int32_t>(spec_.logical_page_capacity) ||
+            tensor.ne[1] != spec_.table_rows || tensor.ne[2] != 1 || tensor.ne[3] != 1 ||
+            !tensor.is_contiguous()) {
+            throw std::invalid_argument("Execution table layout has inconsistent geometry");
+        }
+        layer_tables_.push_back(tensor);
     }
 }
 
-Tensor ExecutionTableStorage::row(std::int32_t index) const {
+Tensor ExecutionTableStorage::row(std::int32_t index, std::uint32_t layer) const {
     if (index < 0 || index >= row_count()) {
         throw std::out_of_range("Execution table row is out of range");
     }
-    return page_offsets_.slice(1, index, 1)
+    return layer_tables_.at(layer)
+        .slice(1, index, 1)
         .view({static_cast<std::int32_t>(logical_page_capacity())});
 }
 
@@ -115,15 +141,33 @@ void ExecutionTableStorage::validate(std::int32_t row_index, std::uint32_t logic
 void ExecutionTableStorage::publish(std::int32_t row_index, std::uint32_t logical_begin,
                                     std::span<const std::int64_t> offsets,
                                     MemorySpan pinned_staging, CudaExecutionView execution) const {
-    require_execution(page_offsets_.device, execution);
+    require_execution(layer_tables_.front().device, execution);
     validate(row_index, logical_begin, offsets);
-    validate_staging(pinned_staging, offsets.size_bytes());
+    const auto layers     = layer_tables_.size();
+    const auto slice_bytes = offsets.size_bytes();
+    validate_staging(pinned_staging, layers * slice_bytes);
     if (offsets.empty()) return;
-    std::memmove(pinned_staging.data, offsets.data(), offsets.size_bytes());
-    const auto target = row(row_index);
-    MemorySpan destination{static_cast<std::int64_t*>(target.data) + logical_begin,
-                           offsets.size_bytes(), target.device};
-    copy_bytes_async(destination, pinned_staging.subspan(0, offsets.size_bytes()), execution);
+    if (layers == 1) {
+        std::memmove(pinned_staging.data, offsets.data(), slice_bytes);
+        const auto target = row(row_index, 0);
+        MemorySpan destination{static_cast<std::int64_t*>(target.data) + logical_begin,
+                               slice_bytes, target.device};
+        copy_bytes_async(destination, pinned_staging.subspan(0, slice_bytes), execution);
+        return;
+    }
+    auto* base_stage = static_cast<std::int64_t*>(pinned_staging.data);
+    for (std::size_t layer = 0; layer < layers; ++layer) {
+        auto* stage_row = base_stage + layer * offsets.size();
+        const auto delta = static_cast<std::int64_t>(layer * layer_stride_);
+        for (std::size_t i = 0; i < offsets.size(); ++i) {
+            stage_row[i] = offsets[i] < 0 ? -1 : offsets[i] + delta;
+        }
+        const auto target = row(row_index, static_cast<std::uint32_t>(layer));
+        MemorySpan destination{static_cast<std::int64_t*>(target.data) + logical_begin,
+                               slice_bytes, target.device};
+        copy_bytes_async(destination,
+                         pinned_staging.subspan(layer * slice_bytes, slice_bytes), execution);
+    }
 }
 
 ContextStorage::ContextStorage(MemorySpan device_arena, MemorySpan host_arena,
@@ -136,9 +180,8 @@ ContextStorage::ContextStorage(MemorySpan device_arena, MemorySpan host_arena,
     if (device_arena_.device.type() != DeviceType::CUDA || device_arena_.bytes > INT64_MAX) {
         throw std::invalid_argument("Context Device arena requires I64-addressable CUDA storage");
     }
-    if (host_arena_.bytes && (host_arena_.device != Device::cpu() || !host_arena_.host_pinned ||
-                              host_arena_.bytes > INT64_MAX)) {
-        throw std::invalid_argument("Context Host arena requires I64-addressable pinned storage");
+    if (host_arena_.bytes && (host_arena_.device != Device::cpu() || host_arena_.bytes > INT64_MAX)) {
+        throw std::invalid_argument("Context Host arena requires I64-addressable CPU storage");
     }
     std::sort(tables_.begin(), tables_.end(),
               [](const auto& left, const auto& right) { return left.pool_id < right.pool_id; });
@@ -151,7 +194,8 @@ ContextStorage::ContextStorage(MemorySpan device_arena, MemorySpan host_arena,
             throw std::invalid_argument("Context execution tables are inconsistent");
         }
         const auto elements = static_cast<std::size_t>(table.tables->logical_page_capacity()) *
-                              static_cast<std::size_t>(table.tables->row_count());
+                              static_cast<std::size_t>(table.tables->row_count()) *
+                              static_cast<std::size_t>(table.tables->layer_count());
         if (elements > SIZE_MAX / sizeof(std::int64_t) - mapping_capacity_) {
             throw std::overflow_error("Context mapping capacity overflow");
         }
@@ -206,6 +250,20 @@ std::size_t ContextStorage::mapping_elements(const ContextActions& actions) {
     return result;
 }
 
+std::size_t ContextStorage::staging_elements(const ContextActions& actions) const {
+    std::size_t result = 0;
+    for (const auto& action : actions.operations) {
+        if (const auto* update = std::get_if<MappingUpdate>(&action)) {
+            const auto layers = static_cast<std::size_t>(tables(update->pool_id).layer_count());
+            if (update->offsets.size() > (SIZE_MAX / sizeof(std::int64_t) - result) / layers) {
+                throw std::overflow_error("Context mapping staging size overflow");
+            }
+            result += update->offsets.size() * layers;
+        }
+    }
+    return result;
+}
+
 bool ContextStorage::uses_cuda(const ContextActions& actions) noexcept {
     return std::any_of(actions.operations.begin(), actions.operations.end(),
                        [](const auto& action) { return !host_only(action); });
@@ -246,7 +304,7 @@ runtime::ContextTransferObservation ContextStorage::describe(const ContextAction
 }
 
 void ContextStorage::validate(const ContextActions& actions, ConstMemorySpan staging) const {
-    validate_staging(staging, mapping_elements(actions) * sizeof(std::int64_t));
+    validate_staging(staging, staging_elements(actions) * sizeof(std::int64_t));
     bool host_actions = false;
     bool cuda_actions = false;
     for (const auto& action : actions.operations) {
@@ -306,13 +364,16 @@ std::size_t ContextStorage::execute(const ContextAction& action, MemorySpan stag
                 const auto destination = range(value.destination);
                 if (host_only(action)) {
                     copy_bytes(destination, source);
+                } else if ((source.device == Device::cpu() && !source.host_pinned) ||
+                           (destination.device == Device::cpu() && !destination.host_pinned)) {
+                    copy_bytes(destination, source, execution);
                 } else {
                     copy_bytes_async(destination, source, execution);
                 }
             } else if constexpr (std::is_same_v<T, MappingUpdate>) {
-                tables(value.pool_id)
-                    .publish(value.row, value.logical_begin, value.offsets, staging, execution);
-                return value.offsets.size() * sizeof(std::int64_t);
+                const auto& table = tables(value.pool_id);
+                table.publish(value.row, value.logical_begin, value.offsets, staging, execution);
+                return value.offsets.size() * table.layer_count() * sizeof(std::int64_t);
             } else if constexpr (std::is_same_v<T, PeerCopy>) {
                 throw std::logic_error("Context peer action requires a prepared migration slot");
             }

@@ -48,7 +48,12 @@ public:
 
     [[nodiscard]] bool occupied() const noexcept { return occupied_; }
 
-    [[nodiscard]] std::size_t pinned_bytes() const noexcept { return mapping_.size(); }
+    static constexpr std::size_t kBounceSlots     = 2;
+    static constexpr std::size_t kBounceSlotBytes = 16ULL << 20;
+
+    [[nodiscard]] std::size_t pinned_bytes() const noexcept {
+        return mapping_.size() + bounce_.size();
+    }
 
     [[nodiscard]] std::span<const runtime::ContextTransferObservation> observations();
     void finish();
@@ -73,6 +78,8 @@ private:
     MemorySpan peer_staging_;
     std::size_t peer_chunk_bytes_ = 0;
     PinnedHostBuffer mapping_;
+    PinnedHostBuffer bounce_;
+    std::vector<CudaCompletionEvent> bounce_done_;
     CudaCopyBatch copies_;
     CudaCompletionEvent source_ready_;
     CudaCompletionEvent completed_;

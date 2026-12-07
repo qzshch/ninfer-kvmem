@@ -21,6 +21,10 @@ class ExecutionTableStorage {
 public:
     ExecutionTableStorage(MemorySpan backing, const KVExecutionTableLayout& layout,
                           MemorySpan context_arena, std::size_t record_bytes);
+    ExecutionTableStorage(MemorySpan backing,
+                          std::span<const KVExecutionTableLayout> layer_layouts,
+                          MemorySpan context_arena, std::size_t record_bytes,
+                          std::size_t layer_stride);
 
     [[nodiscard]] std::uint32_t logical_page_capacity() const noexcept {
         return spec_.logical_page_capacity;
@@ -28,24 +32,34 @@ public:
 
     [[nodiscard]] std::int32_t row_count() const noexcept { return spec_.table_rows; }
 
-    [[nodiscard]] Tensor row(std::int32_t index) const;
+    [[nodiscard]] std::uint32_t layer_count() const noexcept {
+        return static_cast<std::uint32_t>(layer_tables_.size());
+    }
 
-    [[nodiscard]] const Tensor& matrix() const noexcept { return page_offsets_; }
+    [[nodiscard]] std::size_t layer_stride() const noexcept { return layer_stride_; }
+
+    [[nodiscard]] Tensor row(std::int32_t index, std::uint32_t layer = 0) const;
+
+    [[nodiscard]] const Tensor& matrix(std::uint32_t layer = 0) const {
+        return layer_tables_.at(layer);
+    }
 
     void validate(std::int32_t row, std::uint32_t logical_begin,
                   std::span<const std::int64_t> offsets) const;
 
     // Staging is pinned, caller-owned, and remains unchanged until upload completion.
     // A -1 entry is invalid; the caller must ensure that execution cannot access it.
+    // Multi-layer tables require layer_count() * offsets.size() elements of staging.
     void publish(std::int32_t row, std::uint32_t logical_begin,
                  std::span<const std::int64_t> offsets, MemorySpan pinned_staging,
                  CudaExecutionView execution) const;
 
 private:
     KVExecutionTableSpec spec_;
-    Tensor page_offsets_;
+    std::vector<Tensor> layer_tables_;
     MemorySpan context_arena_;
-    std::size_t record_bytes_;
+    std::size_t record_bytes_ = 0;
+    std::size_t layer_stride_ = 0;
     friend class ContextStorage;
 };
 
@@ -67,9 +81,13 @@ public:
 
     [[nodiscard]] MemorySpan range(ContextRange range) const;
     [[nodiscard]] const ExecutionTableStorage& tables(std::uint32_t pool_id) const;
+    [[nodiscard]] bool host_pinned() const noexcept {
+        return !host_arena_.bytes || host_arena_.host_pinned;
+    }
     [[nodiscard]] std::size_t mapping_capacity_elements() const noexcept;
     [[nodiscard]] std::size_t copy_segment_capacity() const noexcept;
     [[nodiscard]] static std::size_t mapping_elements(const ContextActions& actions);
+    [[nodiscard]] std::size_t staging_elements(const ContextActions& actions) const;
     [[nodiscard]] static bool uses_cuda(const ContextActions& actions) noexcept;
     [[nodiscard]] runtime::ContextTransferObservation describe(const ContextAction& action) const;
 
