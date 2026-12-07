@@ -3,12 +3,13 @@
 #include "ops/softmax_attention/qsa/indexer/arguments.h"
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/pipeline.cuh"
+#include "ops/common/quant/fp8.cuh"
 
 namespace ninfer::ops::detail::qsa {
 
 template <int QueryTile, bool Vector, int Threads = (QueryTile > 16 ? QueryTile * 8 : 128),
           int IndexHeads = kIndexHeads, int IndexHeadDim = kIndexHeadDim,
-          Cache KeyCache = Cache::cg, class Arguments, class Store>
+          Cache KeyCache = Cache::cg, bool KeyFp8 = false, class Arguments, class Store>
 __device__ __forceinline__ void indexer_score_tile(const Arguments& a, int b, int start,
                                                    int first_key, int key_end, int key_stride,
                                                    __nv_bfloat16* pipe, Store store) {
@@ -46,12 +47,35 @@ __device__ __forceinline__ void indexer_score_tile(const Arguments& a, int b, in
                     common::store_vec(dst, make_uint4(0, 0, 0, 0));
                     continue;
                 }
-                const auto* src = a.key(segment, g0 + row) + d;
-                if constexpr (Vector)
-                    common::cp_async<16, KeyCache>(dst, src);
-                else {
+                if constexpr (KeyFp8) {
+                    const auto* src = a.key_fp8(segment, g0 + row) + d;
+                    std::uint16_t pairs[4];
+                    if constexpr (Vector) {
+                        const uint2 raw = common::load_ldg<uint2>(src);
+                        pairs[0]        = static_cast<std::uint16_t>(raw.x & 0xffffu);
+                        pairs[1]        = static_cast<std::uint16_t>(raw.x >> 16);
+                        pairs[2]        = static_cast<std::uint16_t>(raw.y & 0xffffu);
+                        pairs[3]        = static_cast<std::uint16_t>(raw.y >> 16);
+                    } else {
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) dst[j] = src[j];
+                        for (int j = 0; j < 4; ++j)
+                            pairs[j] = std::uint16_t(src[2 * j]) |
+                                       (std::uint16_t(src[2 * j + 1]) << 8);
+                    }
+                    const uint4 decoded = make_uint4(
+                        common::fp8_e4m3x2_to_bf16x2_bits(pairs[0]),
+                        common::fp8_e4m3x2_to_bf16x2_bits(pairs[1]),
+                        common::fp8_e4m3x2_to_bf16x2_bits(pairs[2]),
+                        common::fp8_e4m3x2_to_bf16x2_bits(pairs[3]));
+                    common::store_vec(dst, decoded);
+                } else {
+                    const auto* src = a.key(segment, g0 + row) + d;
+                    if constexpr (Vector)
+                        common::cp_async<16, KeyCache>(dst, src);
+                    else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) dst[j] = src[j];
+                    }
                 }
             }
             common::cp_commit();
@@ -132,14 +156,14 @@ __device__ __forceinline__ void indexer_score_tile(const Arguments& a, int b, in
 }
 
 template <int QueryTile, bool Vector, class Arguments, int IndexHeads = kIndexHeads,
-          int IndexHeadDim = kIndexHeadDim>
+          int IndexHeadDim = kIndexHeadDim, bool KeyFp8 = false>
 __global__ __launch_bounds__(QueryTile > 16 ? QueryTile * 8 : 128) void indexer_score_mma_kernel(
     const __grid_constant__ Arguments a) {
     extern __shared__ __align__(16) __nv_bfloat16 pipe[];
     const int per_row = (a.width + QueryTile - 1) / QueryTile;
     const int groups = per_row * a.batch, group = blockIdx.x % groups;
     constexpr int Threads = QueryTile > 16 ? QueryTile * 8 : 128;
-    indexer_score_tile<QueryTile, Vector, Threads, IndexHeads, IndexHeadDim>(
+    indexer_score_tile<QueryTile, Vector, Threads, IndexHeads, IndexHeadDim, Cache::cg, KeyFp8>(
         a, group / per_row, group % per_row * QueryTile,
         (blockIdx.x / groups) * kIndexerStageKeys<IndexHeadDim>, a.columns,
         (gridDim.x / groups) * kIndexerStageKeys<IndexHeadDim>, pipe,

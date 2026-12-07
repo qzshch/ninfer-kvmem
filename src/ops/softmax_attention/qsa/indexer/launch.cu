@@ -13,7 +13,8 @@ void launch_indexer(const Tensor& query, const ConstQsaIndexCacheView& cache,
         i32(batch.valid_columns),
         i32(batch.table_rows),
         static_cast<const std::int64_t*>(cache.keys.records.page_offsets.data),
-        std::int64_t(cache.keys.row_stride_bytes() / 2),
+        std::int64_t(cache.keys.row_stride_bytes() /
+                     (cache.keys.plane.geometry.dtype == DType::FP8_E4M3FN ? 1 : 2)),
         cache.keys.records.page_offsets.nb[1] / 8,
         static_cast<float*>(scratch.scores.data),
         static_cast<std::uint64_t*>(scratch.candidates.data),
@@ -24,7 +25,8 @@ void launch_indexer(const Tensor& query, const ConstQsaIndexCacheView& cache,
         0,
         plan.window_tokens,
         plan.columns,
-        plan.partitions};
+        plan.partitions,
+        cache.keys.plane.geometry.dtype == DType::FP8_E4M3FN};
     const auto& region = cache.keys.plane.tensor.region;
     const auto bytes   = cache.keys.records.storage.bytes - region.offset;
     if (ragged)

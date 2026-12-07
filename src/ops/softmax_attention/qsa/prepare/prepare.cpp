@@ -83,8 +83,11 @@ void validate_kv(const detail::qsa::ViewValidation& v, const QsaKvProjectionView
     };
     vector_planes(main.k_pages, main.k_scale_pages, layout.key);
     vector_planes(main.v_pages, main.v_scale_pages, layout.value);
-    common::operand::paged_plane(cache.index.keys, DType::BF16, {128, 16, 1}, 2, v.op,
-                                 "index pages", v.device);
+    const DType idx_dtype = cache.index.keys.plane.geometry.dtype;
+    v.require(idx_dtype == DType::BF16 || idx_dtype == DType::FP8_E4M3FN,
+              "index pages dtype must be BF16 or FP8_E4M3FN");
+    common::operand::paged_plane(cache.index.keys, idx_dtype, {128, 16, 1},
+                                 dtype_size(idx_dtype), v.op, "index pages", v.device);
     v.require(cache.index.keys.records.page_tokens == main.k_pages.records.page_tokens &&
                   cache.index.keys.records.page_offsets.ne[0] ==
                       main.k_pages.records.page_offsets.ne[0] &&

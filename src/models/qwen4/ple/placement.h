@@ -8,6 +8,8 @@ namespace ninfer::models::qwen4::ple {
 
 inline constexpr std::size_t kHostReserveBytes = 8ULL << 30;
 
+[[nodiscard]] std::size_t host_reserve_bytes() noexcept;
+
 class HostRamBudgetError : public std::invalid_argument {
 public:
     using std::invalid_argument::invalid_argument;

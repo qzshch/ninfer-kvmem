@@ -230,9 +230,18 @@ void PleDriver::append_block(std::optional<ple::Ticket> ticket, const Tensor& id
     }
 }
 
-void PleDriver::proposal_block_submitted(ple::Ticket ticket, std::span<const std::uint32_t> extents,
-                                         std::uint32_t steps) {
-    host()->pipeline->append_block_submitted(ticket, extents, steps);
+void PleDriver::proposal_block_submitted(
+    ple::Ticket ticket, std::span<const std::uint32_t> extents, std::uint32_t steps,
+    std::span<const speculative::SuffixDraftRow> overrides) {
+    host()->pipeline->append_block_submitted(ticket, extents, steps, overrides);
+}
+
+void PleDriver::append_host_block(ple::Ticket ticket,
+                                  std::span<const speculative::SuffixDraftRow> rows) {
+    if (auto* h = host()) {
+        h->pipeline->append_host_block(ticket, rows);
+        h->pipeline->progress();
+    }
 }
 
 void PleDriver::bind_proposal_block(ProposalCapture& capture, const Tensor& ids) {

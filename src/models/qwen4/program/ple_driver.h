@@ -29,7 +29,10 @@ public:
                 std::uint32_t step);
     void proposal_submitted(ple::Ticket, std::span<const std::uint32_t>, std::uint32_t steps);
     void append_block(std::optional<ple::Ticket>, const Tensor&, std::span<const std::uint32_t>);
-    void proposal_block_submitted(ple::Ticket, std::span<const std::uint32_t>, std::uint32_t steps);
+    void proposal_block_submitted(
+        ple::Ticket, std::span<const std::uint32_t>, std::uint32_t steps,
+        std::span<const speculative::SuffixDraftRow> overrides = {});
+    void append_host_block(ple::Ticket, std::span<const speculative::SuffixDraftRow>);
     void bind_proposal_block(ProposalCapture&, const Tensor&);
     void seal(std::optional<ple::Ticket>, std::span<const std::uint32_t> extents);
     bool input_ready(std::optional<ple::Ticket>, const CudaCompletionEvent&) const;

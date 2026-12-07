@@ -2,6 +2,8 @@
 
 #include "models/qwen4/session/session.h"
 #include "models/common/speculative/round_plan.h"
+#include "models/common/speculative/suffix_matcher.h"
+#include <chrono>
 #include "models/qwen4/state/continuation.h"
 #include "models/qwen4/state/kv_cache.h"
 #include "models/qwen4/state/qsa_kvmem.h"
@@ -102,6 +104,7 @@ struct Sequence {
     bool computing                = false;
     SpeculativeStats speculative;
     speculative::SequenceSpeculativeState speculative_state;
+    speculative::SuffixMatcher suffix_matcher;
 };
 
 struct Suspended {
@@ -228,6 +231,10 @@ struct ComputeTransaction {
     std::vector<std::uint8_t> could_speculate;
     std::optional<speculative::CostQuery> cost_query;
     bool record_online_cost = true;
+    std::vector<std::uint8_t> suffix_matched_rows;
+    bool suffix_full_skip = false;
+    bool suffix_any_match = false;
+    std::chrono::steady_clock::time_point submit_time{};
     std::optional<ComputeResult> result;
     ExecutionSample observed_result;
     std::vector<runtime::CommitDecision> decisions;

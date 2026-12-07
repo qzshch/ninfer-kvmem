@@ -117,6 +117,8 @@ public:
     void prepare_forward();
     void prepare_mtp();
     void prepare_dflash();
+    void upload_suffix_overrides(int batch, int steps,
+                                 std::span<const speculative::SuffixDraftRow> suffix_drafts);
     [[nodiscard]] execution::DFlashRun dflash_run(int batch, ops::ContextBucket, int steps);
     void dflash_forward(int batch, ops::ContextBucket, int steps,
                         const execution::DraftSubmit& = {});
@@ -198,6 +200,7 @@ public:
     PleDriver ple_driver;
     CudaCompletionEvent draft_copied;
     PinnedHostBuffer draft_output;
+    PinnedHostBuffer suffix_staging;
     const ExecutionShape& shape;
     std::unique_ptr<models::DecodeGraphSuite> graphs;
     std::unique_ptr<GraphInputs> graph_inputs;

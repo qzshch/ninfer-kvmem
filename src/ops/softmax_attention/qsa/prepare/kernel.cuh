@@ -3,6 +3,7 @@
 #include "ops/softmax_attention/qsa/prepare/norm_rope.cuh"
 #include "ops/softmax_attention/qsa/prepare/arguments.cuh"
 #include "ops/softmax_attention/qsa/prepare/cache.cuh"
+#include <cuda_fp8.h>
 
 namespace ninfer::ops::detail::qsa {
 
@@ -36,9 +37,16 @@ __device__ __forceinline__ void prepare_pool(const PrepareArguments& a, int t, i
     const float2 sc = prepare_sincos<BoundedPhase>(a.frequency[lane], rho);
     norm_rotate<128>(pooled, a.wik, a.epsilon, sc, lane);
     const auto page = a.index_tables[p / 64 + std::int64_t(a.table_rows[b]) * a.index_table_stride];
-    auto* out       = a.index_keys.at((p / 4) % 16, 0, page);
+    if (a.index_fp8) {
+        auto* out = a.index_keys_fp8.at((p / 4) % 16, 0, page);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) out[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
+        for (int j = 0; j < 4; ++j)
+            out[lane + 32 * j] = __nv_cvt_float_to_fp8(pooled[j], __NV_SATFINITE, __NV_E4M3);
+    } else {
+        auto* out = a.index_keys.at((p / 4) % 16, 0, page);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) out[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
+    }
 }
 
 // Only the first completed block can consume the incoming tail. Its warp owns
@@ -167,9 +175,16 @@ __device__ __forceinline__ void prepare_ragged_pool(const RaggedPrepareArguments
     const float2 sc = prepare_sincos<BoundedPhase>(a.frequency[lane], rho);
     norm_rotate<128>(pooled, a.wik, a.epsilon, sc, lane);
     const auto page = a.index_tables[p / 64 + std::int64_t(a.table_rows[seg]) * a.index_table_stride];
-    auto* out       = a.index_keys.at((p / 4) % 16, 0, page);
+    if (a.index_fp8) {
+        auto* out = a.index_keys_fp8.at((p / 4) % 16, 0, page);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) out[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
+        for (int j = 0; j < 4; ++j)
+            out[lane + 32 * j] = __nv_cvt_float_to_fp8(pooled[j], __NV_SATFINITE, __NV_E4M3);
+    } else {
+        auto* out = a.index_keys.at((p / 4) % 16, 0, page);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) out[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
+    }
 }
 
 template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, bool TokenMajor,

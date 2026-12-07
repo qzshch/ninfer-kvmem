@@ -53,6 +53,8 @@ struct PrepareArguments {
     PrepareColumns<__nv_bfloat16> raw_records;
     PrepareColumns<std::int32_t> rope_records;
     PreparePage<__nv_bfloat16> index_keys;
+    PreparePage<std::uint8_t> index_keys_fp8{};
+    bool index_fp8 = false;
     PreparePage<std::uint8_t> keys, values, key_scales, value_scales;
     int tokens, batch, axes, kv_heads;
     float epsilon;

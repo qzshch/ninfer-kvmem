@@ -27,7 +27,8 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
                                  ParallelBinding binding)
     : parameters(p), device(d), cuda(d.execution_view()),
       resources(p, std::move(plan), d, observer), ple_driver(p, resources, d), draft_copied(d),
-      draft_output(resources.plan.pinned_draft_bytes), shape(resources.plan.shape),
+      draft_output(resources.plan.pinned_draft_bytes),
+      suffix_staging(65536), shape(resources.plan.shape),
       prefill_timer(d), gpu_timer(d, shape.gpu_timing), compute_done(d), context_done(d),
       bindings(shape.max_concurrency), mtp_rows(shape.max_concurrency) {
     if (binding.group) parallel.emplace(binding);

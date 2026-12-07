@@ -3,6 +3,7 @@
 #include "models/common/token_input.h"
 #include "models/common/batch.h"
 #include "models/common/speculative/round_plan.h"
+#include "models/common/speculative/suffix_matcher.h"
 
 #include "models/common/context/contract.h"
 #include "models/common/context/directory/state.h"
@@ -78,6 +79,7 @@ struct SpeculativeWork {
     std::vector<std::uint32_t> draft_extents;
     PhysicalBatchShape shape;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    std::vector<speculative::SuffixDraftRow> suffix_drafts;
 };
 
 struct ResidencyBinding {

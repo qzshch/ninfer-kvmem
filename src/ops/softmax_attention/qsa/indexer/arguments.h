@@ -26,6 +26,7 @@ struct IndexerArguments {
     std::uint64_t* candidates;
     std::int32_t *ids, *counts;
     int tokens, batch, begin, width, columns, partitions;
+    bool keys_fp8 = false;
 
     template <class Slot>
     __device__ std::int64_t column(Slot slot) const {
@@ -59,6 +60,11 @@ struct IndexerArguments {
         return reinterpret_cast<const __nv_bfloat16*>(reinterpret_cast<const std::uint8_t*>(keys) +
                                                       offset) +
                (g % 16) * key_row_stride;
+    }
+
+    __device__ const std::uint8_t* key_fp8(int b, int g) const {
+        const auto offset = tables[g / 16 + std::int64_t(table_rows[b]) * table_stride];
+        return reinterpret_cast<const std::uint8_t*>(keys) + offset + (g % 16) * key_row_stride;
     }
 };
 

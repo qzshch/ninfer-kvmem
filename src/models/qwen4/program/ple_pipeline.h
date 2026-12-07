@@ -2,6 +2,7 @@
 
 #include "models/qwen4/ple/upload.h"
 #include "models/qwen4/ple/prepare.h"
+#include "models/common/speculative/suffix_matcher.h"
 #include "runtime/executor/contract.h"
 
 #include <optional>
@@ -36,8 +37,10 @@ public:
     void append_submitted(ple::Ticket, std::span<const std::uint32_t> extents, std::uint32_t step);
     void append_device_block(ple::Ticket, const Tensor&, std::span<const std::uint32_t> extents);
     void capture_append_block(std::uint32_t slot, const Tensor&, CudaExecutionView);
-    void append_block_submitted(ple::Ticket, std::span<const std::uint32_t> extents,
-                                std::uint32_t steps);
+    void append_block_submitted(
+        ple::Ticket, std::span<const std::uint32_t> extents, std::uint32_t steps,
+        std::span<const speculative::SuffixDraftRow> overrides = {});
+    void append_host_block(ple::Ticket, std::span<const speculative::SuffixDraftRow> rows);
     void seal(ple::Ticket, std::span<const std::uint32_t> valid_columns);
     [[nodiscard]] bool input_ready(ple::Ticket);
     // IDs are available once appends have retired, before embedding preparation completes.
@@ -76,10 +79,11 @@ private:
     struct DeviceAppend {
         CudaCompletionEvent produced, copied;
         std::vector<std::uint8_t> lengths;
+        std::vector<speculative::SuffixDraftRow> overrides;
         bool pending = false;
 
         DeviceAppend(const DeviceContext& device, std::uint32_t capacity)
-            : produced(device), copied(device), lengths(capacity) {}
+            : produced(device), copied(device), lengths(capacity), overrides(capacity) {}
     };
 
     [[nodiscard]] bool matches(const Window&, std::uint32_t, std::uint32_t,

@@ -306,7 +306,7 @@ std::optional<ExecutionPlan> plan_execution(
     if (host_ple && NINFER_SHARED_PHYSICAL_MEMORY != 0) {
         const auto system =
             ple::host_execution_budget(available_host_bytes, 0, pending_ple_host_bytes);
-        const auto reserved = pending_ple_host_bytes + ple::kHostReserveBytes;
+        const auto reserved = pending_ple_host_bytes + ple::host_reserve_bytes();
         available           = std::min(system, available > reserved ? available - reserved : 0);
     }
     auto out =

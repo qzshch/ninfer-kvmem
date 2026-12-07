@@ -69,4 +69,71 @@ inline QsaKvMemLiveTelemetry& qsa_kvmem_live_telemetry() noexcept {
     return instance;
 }
 
+struct OptimizationAttributionSnapshot {
+    bool suffix_enabled                  = false;
+    std::uint64_t suffix_rounds_full_skip = 0;
+    std::uint64_t suffix_rounds_hybrid   = 0;
+    std::uint64_t suffix_rounds_dflash   = 0;
+    std::uint64_t suffix_rows            = 0;
+    std::uint64_t dflash_rows            = 0;
+    std::uint64_t suffix_draft_tokens    = 0;
+    std::uint64_t suffix_accepted_tokens = 0;
+    std::uint64_t dflash_draft_tokens    = 0;
+    std::uint64_t dflash_accepted_tokens = 0;
+    std::uint64_t suffix_lookup_ns       = 0;
+    std::uint64_t step_ns_full_skip      = 0;
+    std::uint64_t step_ns_hybrid         = 0;
+    std::uint64_t step_ns_dflash         = 0;
+    bool indexer_fp8_enabled             = false;
+    std::uint64_t indexer_page_bytes     = 0;
+    std::uint64_t ple_host_reserve_bytes = 0;
+};
+
+struct OptimizationAttributionTelemetry {
+    std::atomic<std::uint64_t> suffix_enabled{0};
+    std::atomic<std::uint64_t> suffix_rounds_full_skip{0};
+    std::atomic<std::uint64_t> suffix_rounds_hybrid{0};
+    std::atomic<std::uint64_t> suffix_rounds_dflash{0};
+    std::atomic<std::uint64_t> suffix_rows{0};
+    std::atomic<std::uint64_t> dflash_rows{0};
+    std::atomic<std::uint64_t> suffix_draft_tokens{0};
+    std::atomic<std::uint64_t> suffix_accepted_tokens{0};
+    std::atomic<std::uint64_t> dflash_draft_tokens{0};
+    std::atomic<std::uint64_t> dflash_accepted_tokens{0};
+    std::atomic<std::uint64_t> suffix_lookup_ns{0};
+    std::atomic<std::uint64_t> step_ns_full_skip{0};
+    std::atomic<std::uint64_t> step_ns_hybrid{0};
+    std::atomic<std::uint64_t> step_ns_dflash{0};
+    std::atomic<std::uint64_t> indexer_fp8_enabled{0};
+    std::atomic<std::uint64_t> indexer_page_bytes{0};
+    std::atomic<std::uint64_t> ple_host_reserve_bytes{0};
+
+    [[nodiscard]] OptimizationAttributionSnapshot snapshot() const noexcept {
+        return {
+            .suffix_enabled          = suffix_enabled.load(std::memory_order_relaxed) != 0,
+            .suffix_rounds_full_skip = suffix_rounds_full_skip.load(std::memory_order_relaxed),
+            .suffix_rounds_hybrid    = suffix_rounds_hybrid.load(std::memory_order_relaxed),
+            .suffix_rounds_dflash    = suffix_rounds_dflash.load(std::memory_order_relaxed),
+            .suffix_rows             = suffix_rows.load(std::memory_order_relaxed),
+            .dflash_rows             = dflash_rows.load(std::memory_order_relaxed),
+            .suffix_draft_tokens     = suffix_draft_tokens.load(std::memory_order_relaxed),
+            .suffix_accepted_tokens  = suffix_accepted_tokens.load(std::memory_order_relaxed),
+            .dflash_draft_tokens     = dflash_draft_tokens.load(std::memory_order_relaxed),
+            .dflash_accepted_tokens  = dflash_accepted_tokens.load(std::memory_order_relaxed),
+            .suffix_lookup_ns        = suffix_lookup_ns.load(std::memory_order_relaxed),
+            .step_ns_full_skip       = step_ns_full_skip.load(std::memory_order_relaxed),
+            .step_ns_hybrid          = step_ns_hybrid.load(std::memory_order_relaxed),
+            .step_ns_dflash          = step_ns_dflash.load(std::memory_order_relaxed),
+            .indexer_fp8_enabled     = indexer_fp8_enabled.load(std::memory_order_relaxed) != 0,
+            .indexer_page_bytes      = indexer_page_bytes.load(std::memory_order_relaxed),
+            .ple_host_reserve_bytes  = ple_host_reserve_bytes.load(std::memory_order_relaxed),
+        };
+    }
+};
+
+inline OptimizationAttributionTelemetry& optimization_attribution_telemetry() noexcept {
+    static OptimizationAttributionTelemetry instance;
+    return instance;
+}
+
 } // namespace ninfer

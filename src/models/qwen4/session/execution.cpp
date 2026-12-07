@@ -1,4 +1,5 @@
 #include "models/qwen4/session/internal.h"
+#include "ninfer/observability/kvmem_telemetry.h"
 
 #include "models/common/speculative/growth.h"
 
@@ -280,9 +281,47 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                 ? std::make_shared<const SpeculativeExecutionGeometry>(tx.round->geometry(path))
                 : nullptr;
         if (tx.round->route().width > 1) {
-            tx.kind        = Kind::Speculative;
-            work.operation = SpeculativeWork{
-                tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
+            tx.kind = Kind::Speculative;
+            std::vector<speculative::SuffixDraftRow> suffix_drafts;
+            if (!options.mtp() && speculative::suffix_draft_enabled()) {
+                auto& attr = ninfer::optimization_attribution_telemetry();
+                attr.suffix_enabled.store(1, std::memory_order_relaxed);
+                const auto t0 = std::chrono::steady_clock::now();
+                suffix_drafts.resize(members.size());
+                tx.suffix_matched_rows.assign(members.size(), 0);
+                const auto min_match = speculative::suffix_min_match_length();
+                bool any_active = false, all_matched = true, any_matched = false;
+                for (std::size_t b = 0; b < members.size(); ++b) {
+                    if (!extents[b]) continue;
+                    any_active = true;
+                    auto& s         = p.sequence(members[b]);
+                    const auto view = s.ledger.view();
+                    s.suffix_matcher.sync(view);
+                    const auto m = s.suffix_matcher.lookup(view, extents[b], min_match);
+                    if (m.count >= extents[b]) {
+                        suffix_drafts[b]          = m;
+                        suffix_drafts[b].count    = extents[b];
+                        tx.suffix_matched_rows[b] = 1;
+                        any_matched               = true;
+                    } else {
+                        all_matched = false;
+                    }
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                attr.suffix_lookup_ns.fetch_add(
+                    static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
+                    std::memory_order_relaxed);
+                tx.suffix_any_match = any_matched;
+                tx.suffix_full_skip = any_active && all_matched;
+                if (!any_matched) suffix_drafts.clear();
+            }
+            tx.submit_time = std::chrono::steady_clock::now();
+            work.operation = SpeculativeWork{tx.rows,
+                                             {extents.begin(), extents.end()},
+                                             shape,
+                                             std::move(geometry),
+                                             std::move(suffix_drafts)};
         } else {
             ForwardWork ordinary{ForwardKind::Ordinary, SampleKind::NextToken, tx.rows};
             ordinary.shape       = shape;

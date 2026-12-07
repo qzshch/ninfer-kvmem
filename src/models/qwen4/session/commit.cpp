@@ -1,4 +1,5 @@
 #include "models/qwen4/session/internal.h"
+#include "ninfer/observability/kvmem_telemetry.h"
 
 #include <algorithm>
 
@@ -277,6 +278,22 @@ CommitResult Session::commit(PendingBatch&& batch,
             speculative::record_speculative_commit(
                 s.speculative, feedback, decision, tx.could_speculate[b], proposed, output.drafts,
                 output.accepted_drafts, output.draft_confidences, output.target_top1_probability);
+            if (tx.kind == detail::ComputeTransaction::Kind::Speculative && output.drafts) {
+                auto& attr = ninfer::optimization_attribution_telemetry();
+                const bool is_suffix =
+                    b < tx.suffix_matched_rows.size() && tx.suffix_matched_rows[b] != 0;
+                if (is_suffix) {
+                    attr.suffix_rows.fetch_add(1, std::memory_order_relaxed);
+                    attr.suffix_draft_tokens.fetch_add(output.drafts, std::memory_order_relaxed);
+                    attr.suffix_accepted_tokens.fetch_add(output.accepted_drafts,
+                                                          std::memory_order_relaxed);
+                } else {
+                    attr.dflash_rows.fetch_add(1, std::memory_order_relaxed);
+                    attr.dflash_draft_tokens.fetch_add(output.drafts, std::memory_order_relaxed);
+                    attr.dflash_accepted_tokens.fetch_add(output.accepted_drafts,
+                                                          std::memory_order_relaxed);
+                }
+            }
         }
         row.speculative = s.speculative;
 
@@ -301,6 +318,24 @@ CommitResult Session::commit(PendingBatch&& batch,
             row.disposition = decision.terminal ? runtime::CommitDisposition::Finishable
                                                 : runtime::CommitDisposition::Active;
             result.rows[b].capture_ready = s.capture_pending;
+        }
+    }
+    if (batch.decode_ && tx.kind == detail::ComputeTransaction::Kind::Speculative &&
+        tx.submit_time.time_since_epoch().count() != 0) {
+        auto& attr = ninfer::optimization_attribution_telemetry();
+        const auto dt_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - tx.submit_time)
+                .count());
+        if (tx.suffix_full_skip) {
+            attr.suffix_rounds_full_skip.fetch_add(1, std::memory_order_relaxed);
+            attr.step_ns_full_skip.fetch_add(dt_ns, std::memory_order_relaxed);
+        } else if (tx.suffix_any_match) {
+            attr.suffix_rounds_hybrid.fetch_add(1, std::memory_order_relaxed);
+            attr.step_ns_hybrid.fetch_add(dt_ns, std::memory_order_relaxed);
+        } else {
+            attr.suffix_rounds_dflash.fetch_add(1, std::memory_order_relaxed);
+            attr.step_ns_dflash.fetch_add(dt_ns, std::memory_order_relaxed);
         }
     }
     batch.ticket_ = {};

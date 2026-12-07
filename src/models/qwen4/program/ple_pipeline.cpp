@@ -233,8 +233,9 @@ void PlePipeline::capture_append_block(std::uint32_t slot, const Tensor& ids,
     capture_append(slot, ids, 0, cuda);
 }
 
-void PlePipeline::append_block_submitted(ple::Ticket ticket, std::span<const std::uint32_t> extents,
-                                         std::uint32_t steps) {
+void PlePipeline::append_block_submitted(
+    ple::Ticket ticket, std::span<const std::uint32_t> extents, std::uint32_t steps,
+    std::span<const speculative::SuffixDraftRow> overrides) {
     auto& w = window(ticket);
     if (!steps || steps > shape_.draft_tokens || w.ragged || w.next_append || w.append_count ||
         w.block_steps || w.seal_requested || w.cancelled || !w.owner ||
@@ -246,10 +247,30 @@ void PlePipeline::append_block_submitted(ple::Ticket ticket, std::span<const std
     for (std::size_t b = 0; b < extents.size(); ++b) {
         if (extents[b] > steps) throw std::logic_error("invalid PLE draft block extent");
         transfer.lengths[b] = extents[b];
+        if (b < overrides.size() && overrides[b].count > 0)
+            transfer.overrides[b] = overrides[b];
+        else
+            transfer.overrides[b].count = 0;
     }
     transfer.pending = true;
     w.block_steps    = steps;
     ++w.append_count;
+}
+
+void PlePipeline::append_host_block(ple::Ticket ticket,
+                                    std::span<const speculative::SuffixDraftRow> rows) {
+    auto& w = window(ticket);
+    if (w.ragged || w.next_append || w.append_count || w.block_steps || w.seal_requested ||
+        w.cancelled || !w.owner || rows.size() != w.prefixes.identities.size())
+        throw std::logic_error("invalid PLE host draft block handoff");
+    if (w.error) std::rethrow_exception(w.error);
+    std::size_t count = 0;
+    for (std::uint32_t b = 0; b < rows.size(); ++b) {
+        if (rows[b].count) {
+            additions_[count++] = {b, std::span<const std::int32_t>(rows[b].tokens).first(rows[b].count)};
+        }
+    }
+    if (count) prepare_->append(w.ticket, std::span(additions_).first(count));
 }
 
 void PlePipeline::seal(ple::Ticket ticket, std::span<const std::uint32_t> valid) {
@@ -300,8 +321,15 @@ void PlePipeline::collect_appends(Window& w) {
                 std::size_t count = 0;
                 for (std::uint32_t b = 0; b < batch; ++b)
                     if (transfer.lengths[b]) {
-                        const auto stride   = w.block_steps ? w.block_steps : 1;
-                        additions_[count++] = {b, {ids + b * stride, transfer.lengths[b]}};
+                        if (w.block_steps && b < transfer.overrides.size() &&
+                            transfer.overrides[b].count >= transfer.lengths[b]) {
+                            additions_[count++] = {
+                                b, std::span<const std::int32_t>(transfer.overrides[b].tokens)
+                                       .first(transfer.lengths[b])};
+                        } else {
+                            const auto stride   = w.block_steps ? w.block_steps : 1;
+                            additions_[count++] = {b, {ids + b * stride, transfer.lengths[b]}};
+                        }
                     }
                 if (count) prepare_->append(w.ticket, std::span(additions_).first(count));
             } catch (...) {

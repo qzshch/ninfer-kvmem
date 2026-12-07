@@ -87,8 +87,12 @@ void indexer(const Tensor& query, const ConstQsaIndexCacheView& cache, const Qsa
     v.dense(batch.positions, DType::I32, {tokens, rows, 1, 1}, 4, "positions");
     v.metadata(batch.valid_columns, ragged ? ragged->num_seqs() : rows, "valid columns");
     v.metadata(batch.table_rows, ragged ? ragged->num_seqs() : rows, "table rows");
-    common::operand::paged_plane(cache.keys, DType::BF16, {detail::qsa::kIndexHeadDim, 16, 1}, 2,
-                                 "qsa_indexer", "index pages", execution.device());
+    const DType idx_dtype = cache.keys.plane.geometry.dtype;
+    v.require(idx_dtype == DType::BF16 || idx_dtype == DType::FP8_E4M3FN,
+              "index pages dtype must be BF16 or FP8_E4M3FN");
+    common::operand::paged_plane(cache.keys, idx_dtype, {detail::qsa::kIndexHeadDim, 16, 1},
+                                 dtype_size(idx_dtype), "qsa_indexer", "index pages",
+                                 execution.device());
     v.require(cache.keys.records.page_tokens == 64 && cache.keys.plane.geometry.tokens_per_row == 4,
               "index record geometry");
     const auto& table = cache.keys.records.page_offsets;

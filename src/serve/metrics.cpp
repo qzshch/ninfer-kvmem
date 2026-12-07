@@ -667,6 +667,56 @@ std::string Metrics::render(const EngineSnapshot& snapshot, const ServiceSnapsho
             << "ninfer_kvmem_l1_transfer_bytes_total{direction=\"d2h\"} " << kvmem.d2h_bytes
             << '\n';
     }
+    const auto attr = ninfer::optimization_attribution_telemetry().snapshot();
+    gauge("qsa_indexer_key_fp8", attr.indexer_fp8_enabled ? 1 : 0,
+          "Whether QSA Indexer Key FP8 E4M3 compression is enabled.");
+    if (attr.indexer_page_bytes)
+        gauge("qsa_indexer_page_bytes", attr.indexer_page_bytes,
+              "QSA Pool-1 Indexer Key page size in bytes.");
+    if (attr.ple_host_reserve_bytes)
+        gauge("ple_host_reserve_bytes", attr.ple_host_reserve_bytes,
+              "Configured PLE Host RAM reserve in bytes.");
+    gauge("spec_suffix_enabled", attr.suffix_enabled ? 1 : 0,
+          "Whether CPU context suffix matching speculative drafting is enabled.");
+    if (attr.suffix_enabled || attr.suffix_rounds_dflash || attr.suffix_rounds_hybrid ||
+        attr.suffix_rounds_full_skip) {
+        header("spec_suffix_rounds_total", "counter",
+               "Speculative decode rounds broken down by draft source mode.");
+        out << "ninfer_spec_suffix_rounds_total{mode=\"full_skip\"} "
+            << attr.suffix_rounds_full_skip << '\n'
+            << "ninfer_spec_suffix_rounds_total{mode=\"hybrid\"} "
+            << attr.suffix_rounds_hybrid << '\n'
+            << "ninfer_spec_suffix_rounds_total{mode=\"dflash_only\"} "
+            << attr.suffix_rounds_dflash << '\n';
+        header("spec_suffix_rows_total", "counter",
+               "Speculative decode rows broken down by draft source.");
+        out << "ninfer_spec_suffix_rows_total{source=\"suffix\"} " << attr.suffix_rows << '\n'
+            << "ninfer_spec_suffix_rows_total{source=\"dflash\"} " << attr.dflash_rows << '\n';
+        header("spec_suffix_draft_tokens_total", "counter",
+               "Drafted speculative tokens broken down by source.");
+        out << "ninfer_spec_suffix_draft_tokens_total{source=\"suffix\"} "
+            << attr.suffix_draft_tokens << '\n'
+            << "ninfer_spec_suffix_draft_tokens_total{source=\"dflash\"} "
+            << attr.dflash_draft_tokens << '\n';
+        header("spec_suffix_accepted_tokens_total", "counter",
+               "Accepted speculative tokens broken down by source.");
+        out << "ninfer_spec_suffix_accepted_tokens_total{source=\"suffix\"} "
+            << attr.suffix_accepted_tokens << '\n'
+            << "ninfer_spec_suffix_accepted_tokens_total{source=\"dflash\"} "
+            << attr.dflash_accepted_tokens << '\n';
+        out << "# HELP ninfer_spec_suffix_lookup_seconds_total Cumulative CPU time in suffix matcher.\n"
+            << "# TYPE ninfer_spec_suffix_lookup_seconds_total counter\n"
+            << "ninfer_spec_suffix_lookup_seconds_total "
+            << (static_cast<double>(attr.suffix_lookup_ns) * 1e-9) << '\n';
+        header("spec_suffix_step_seconds_total", "counter",
+               "Cumulative speculative step wall seconds broken down by draft mode.");
+        out << "ninfer_spec_suffix_step_seconds_total{mode=\"full_skip\"} "
+            << (static_cast<double>(attr.step_ns_full_skip) * 1e-9) << '\n'
+            << "ninfer_spec_suffix_step_seconds_total{mode=\"hybrid\"} "
+            << (static_cast<double>(attr.step_ns_hybrid) * 1e-9) << '\n'
+            << "ninfer_spec_suffix_step_seconds_total{mode=\"dflash_only\"} "
+            << (static_cast<double>(attr.step_ns_dflash) * 1e-9) << '\n';
+    }
     return out.str();
 }
 

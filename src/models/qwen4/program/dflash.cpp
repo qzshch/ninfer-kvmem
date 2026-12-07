@@ -55,6 +55,57 @@ void RankProgramImpl::prepare_verify_ids(const execution::BatchView& batch, int 
         device_tensor(io.speculative->extents).slice(0, 0, batch.batch), ids, cuda);
 }
 
+void RankProgramImpl::upload_suffix_overrides(
+    int batch, int steps, std::span<const speculative::SuffixDraftRow> suffix_drafts) {
+    const auto& io   = resources.buffers();
+    const auto& d    = *io.dflash;
+    const int k      = dimension(parameters.profile->config.draft->dflash2->selector_top_k);
+    auto drafts_t    = draft_proposals(batch, steps);
+    auto cand_t      = packed_tensor(d.candidate_ids, {k, steps, batch});
+    auto q_t         = packed_tensor(d.proposal_q, {k, steps, batch});
+    auto conf_t      = packed_tensor(*io.draft_confidences, {steps, batch});
+
+    const std::size_t row_prop_bytes = std::size_t(steps) * sizeof(std::int32_t);
+    const std::size_t row_cand_bytes = std::size_t(k) * steps * sizeof(std::int32_t);
+    const std::size_t row_q_bytes    = std::size_t(k) * steps * sizeof(float);
+    const std::size_t row_conf_bytes = std::size_t(steps) * sizeof(float);
+    const std::size_t row_stride     = row_prop_bytes + row_cand_bytes + row_q_bytes + row_conf_bytes;
+    if (row_stride * std::size_t(batch) > suffix_staging.size()) return;
+
+    auto* base = static_cast<std::byte*>(suffix_staging.data());
+    for (int b = 0; b < batch && b < int(suffix_drafts.size()); ++b) {
+        const auto& sr = suffix_drafts[b];
+        if (!sr.count) continue;
+        auto* slot    = base + std::size_t(b) * row_stride;
+        auto* h_prop  = reinterpret_cast<std::int32_t*>(slot);
+        auto* h_cand  = reinterpret_cast<std::int32_t*>(slot + row_prop_bytes);
+        auto* h_q     = reinterpret_cast<float*>(slot + row_prop_bytes + row_cand_bytes);
+        auto* h_conf  = reinterpret_cast<float*>(slot + row_prop_bytes + row_cand_bytes + row_q_bytes);
+        std::fill_n(h_prop, steps, 0);
+        std::fill_n(h_cand, k * steps, 0);
+        std::fill_n(h_q, k * steps, 0.0F);
+        std::fill_n(h_conf, steps, 0.0F);
+        const int cnt = std::min<int>(steps, int(sr.count));
+        for (int s = 0; s < cnt; ++s) {
+            h_prop[s]         = sr.tokens[s];
+            h_cand[s * k + 0] = sr.tokens[s];
+            h_q[s * k + 0]    = 1.0F;
+            h_conf[s]         = 1.0F;
+        }
+        auto* d_prop = static_cast<std::int32_t*>(drafts_t.data) + std::size_t(b) * steps;
+        auto* d_cand = static_cast<std::int32_t*>(cand_t.data) + std::size_t(b) * k * steps;
+        auto* d_q    = static_cast<float*>(q_t.data) + std::size_t(b) * k * steps;
+        auto* d_conf = static_cast<float*>(conf_t.data) + std::size_t(b) * steps;
+        CUDA_CHECK(cudaMemcpyAsync(d_prop, h_prop, row_prop_bytes, cudaMemcpyHostToDevice,
+                                   cuda.stream()));
+        CUDA_CHECK(cudaMemcpyAsync(d_cand, h_cand, row_cand_bytes, cudaMemcpyHostToDevice,
+                                   cuda.stream()));
+        CUDA_CHECK(cudaMemcpyAsync(d_q, h_q, row_q_bytes, cudaMemcpyHostToDevice, cuda.stream()));
+        CUDA_CHECK(cudaMemcpyAsync(d_conf, h_conf, row_conf_bytes, cudaMemcpyHostToDevice,
+                                   cuda.stream()));
+    }
+}
+
 void RankProgramImpl::prepare_dflash() {
     auto& f          = *compute;
     const auto& work = std::get<SpeculativeWork>(f.request.work.operation);
@@ -65,6 +116,16 @@ void RankProgramImpl::prepare_dflash() {
     f.verify = VerifyRound{width, work.draft_extents};
     f.tokens = width;
     prepare_main_inputs(f.rows, width);
+
+    const bool has_suffix = !work.suffix_drafts.empty();
+    bool any_active = false, all_suffix = has_suffix;
+    for (std::size_t b = 0; b < f.rows.size(); ++b) {
+        if (!work.draft_extents[b]) continue;
+        any_active = true;
+        if (b >= work.suffix_drafts.size() || work.suffix_drafts[b].count < work.draft_extents[b])
+            all_suffix = false;
+    }
+    const bool full_suffix_skip = has_suffix && any_active && all_suffix;
 
     const auto& d          = *resources.buffers().dflash;
     auto* columns          = static_cast<std::int32_t*>(host_tensor(d.valid_columns).data);
@@ -84,14 +145,29 @@ void RankProgramImpl::prepare_dflash() {
     }
     const auto drafts = draft_proposals(batch, steps);
     if (f.graph_route) {
-        graphs->launch_proposal(*f.graph_route, {.buckets = f.draft_buckets, .slot = f.ple->slot});
-        ple_driver.proposal_block_submitted(*f.ple, work.draft_extents, steps);
+        if (full_suffix_skip) {
+            install_decode(batch);
+            gpu_timer.begin_draft();
+            upload_suffix_overrides(batch, steps, work.suffix_drafts);
+            gpu_timer.end_draft();
+            ple_driver.append_host_block(*f.ple, work.suffix_drafts);
+        } else {
+            graphs->launch_proposal(*f.graph_route,
+                                    {.buckets = f.draft_buckets, .slot = f.ple->slot});
+            if (has_suffix) upload_suffix_overrides(batch, steps, work.suffix_drafts);
+            ple_driver.proposal_block_submitted(*f.ple, work.draft_extents, steps,
+                                                work.suffix_drafts);
+        }
     } else {
         install_decode(batch);
         gpu_timer.begin_draft();
-        dflash_forward(batch, bucket, steps);
+        if (!full_suffix_skip) dflash_forward(batch, bucket, steps);
+        if (has_suffix) upload_suffix_overrides(batch, steps, work.suffix_drafts);
         gpu_timer.end_draft();
-        ple_driver.append_block(f.ple, drafts, work.draft_extents);
+        if (full_suffix_skip && ple_driver.requires_handoff())
+            ple_driver.append_host_block(*f.ple, work.suffix_drafts);
+        else
+            ple_driver.append_block(f.ple, drafts, work.draft_extents);
         prepare_verify_ids(f.batch, steps);
         if (!ple_driver.requires_handoff() && std::ranges::any_of(f.rows, &WorkRow::constrained))
             read_drafts(f.batch);

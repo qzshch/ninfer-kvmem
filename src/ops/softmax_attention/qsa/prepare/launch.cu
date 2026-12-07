@@ -71,7 +71,13 @@ PrepareArguments prepare_arguments(const QsaKvProjectionView& p,
         prepare_state<std::int32_t>(before.first_rope),
         prepare_columns<__nv_bfloat16>(records.raw_keys),
         prepare_columns<std::int32_t>(records.rope_positions),
-        prepare_page<__nv_bfloat16>(cache.index.keys),
+        cache.index.keys.plane.geometry.dtype == DType::FP8_E4M3FN
+            ? PreparePage<__nv_bfloat16>{}
+            : prepare_page<__nv_bfloat16>(cache.index.keys),
+        cache.index.keys.plane.geometry.dtype == DType::FP8_E4M3FN
+            ? prepare_page<std::uint8_t>(cache.index.keys)
+            : PreparePage<std::uint8_t>{},
+        cache.index.keys.plane.geometry.dtype == DType::FP8_E4M3FN,
         prepare_page<std::uint8_t>(cache.main.k_pages),
         prepare_page<std::uint8_t>(cache.main.v_pages),
         prepare_page<std::uint8_t>(cache.main.k_scale_pages),

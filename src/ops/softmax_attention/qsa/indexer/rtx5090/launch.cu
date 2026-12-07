@@ -9,7 +9,7 @@
 
 namespace ninfer::ops::detail::qsa {
 namespace {
-template <int Blocks, bool Vector, class Arguments>
+template <int Blocks, bool Vector, bool KeyFp8, class Arguments>
 __global__ __launch_bounds__(256) void __cluster_dims__(Blocks, 1, 1)
     indexer_mma_partition(const __grid_constant__ Arguments a, int first_part) {
     constexpr int Tile = Blocks * 4, Shard = kIndexerPartition / Blocks;
@@ -26,7 +26,7 @@ __global__ __launch_bounds__(256) void __cluster_dims__(Blocks, 1, 1)
     const int shard_first = first + rank * Shard;
     // Each block stages one key shard for all queries. After scoring it owns
     // four complete selections and reads their other shards from its peers.
-    indexer_score_tile<Tile, Vector, 256>(
+    indexer_score_tile<Tile, Vector, 256, kIndexHeads, kIndexHeadDim, Cache::cg, KeyFp8>(
         a, b, start, shard_first, shard_first + Shard, kIndexerStageKeys<kIndexHeadDim>, pipe,
         [&](int slot, int g, float value) {
             scores[(slot - (b * a.width + start)) * Shard + g - shard_first] = value;
@@ -60,10 +60,11 @@ __global__ __launch_bounds__(256) void __cluster_dims__(Blocks, 1, 1)
     if constexpr (Blocks > 1) cluster.sync(); // Peers have finished using this shard.
 }
 
-template <int Tile, bool Vector, class Arguments>
+template <int Tile, bool Vector, bool KeyFp8, class Arguments>
 void launch_score(Arguments a, IndexerWindowPlan plan, cudaStream_t stream) {
     constexpr int threads = Tile > 16 ? Tile * 8 : 128;
-    constexpr auto kernel = indexer_score_mma_kernel<Tile, Vector, Arguments>;
+    constexpr auto kernel =
+        indexer_score_mma_kernel<Tile, Vector, Arguments, kIndexHeads, kIndexHeadDim, KeyFp8>;
     constexpr int bytes =
         2 * kIndexerStageKeys<kIndexHeadDim> * kIndexHeadDim * sizeof(__nv_bfloat16);
     const int shared = common::prepare_shared<bytes, kernel, true>();
@@ -85,12 +86,12 @@ void launch_merge(Arguments a, cudaStream_t stream) {
         indexer_merge_large<64, Partition><<<slots, 1024, 0, stream>>>(a);
 }
 
-template <bool Vector, class Arguments>
+template <bool Vector, bool KeyFp8, class Arguments>
 void launch_scoring_window(Arguments a, IndexerPlan plan, IndexerWindowPlan window,
                            cudaStream_t stream) {
     if (plan.partition_scores_on_chip) {
         const auto submit = [&]<int Blocks>() {
-            constexpr auto kernel = indexer_mma_partition<Blocks, Vector, Arguments>;
+            constexpr auto kernel = indexer_mma_partition<Blocks, Vector, KeyFp8, Arguments>;
             constexpr int bytes =
                 4 * kIndexerPartition * sizeof(float) +
                 2 * kIndexerStageKeys<kIndexHeadDim> * kIndexHeadDim * sizeof(__nv_bfloat16);
@@ -110,21 +111,21 @@ void launch_scoring_window(Arguments a, IndexerPlan plan, IndexerWindowPlan wind
         return;
     }
     if (window.score == IndexerScore::Simt16) {
-        indexer_score_simt_kernel<Vector>
+        indexer_score_simt_kernel<Vector, Arguments, kIndexHeads, kIndexHeadDim, KeyFp8>
             <<<window.score_workers, kIndexerSimtThreads, 0, stream>>>(a);
     } else {
         switch (window.query_tile) {
         case 4:
-            launch_score<4, Vector>(a, window, stream);
+            launch_score<4, Vector, KeyFp8>(a, window, stream);
             break;
         case 8:
-            launch_score<8, Vector>(a, window, stream);
+            launch_score<8, Vector, KeyFp8>(a, window, stream);
             break;
         case 16:
-            launch_score<16, Vector>(a, window, stream);
+            launch_score<16, Vector, KeyFp8>(a, window, stream);
             break;
         default:
-            launch_score<32, Vector>(a, window, stream);
+            launch_score<32, Vector, KeyFp8>(a, window, stream);
             break;
         }
     }
@@ -164,8 +165,9 @@ void launch_indexer_windows(Arguments input, IndexerPlan plan, std::size_t,
         for (std::size_t i = 1; i < offsets.size(); ++i)
             longest = std::max(longest, offsets[i] - offsets[i - 1]);
     }
-    const bool vector = common::operand::aligned(input.keys, 16) && input.key_row_stride % 8 == 0 &&
-                        key_alignment % 16 == 0;
+    const std::size_t vec_align = input.keys_fp8 ? 8 : 16;
+    const bool vector = common::operand::aligned(input.keys, vec_align) &&
+                        input.key_row_stride % 8 == 0 && key_alignment % vec_align == 0;
     for (std::int64_t first = 0; first < input.batch; first += plan.window_batch) {
         auto rows         = input;
         rows.batch        = std::min(plan.window_batch, input.batch - int(first));
@@ -179,10 +181,17 @@ void launch_indexer_windows(Arguments input, IndexerPlan plan, std::size_t,
         for_each_indexer_window(rows, plan, [&](Arguments a) {
             const auto window = select_indexer_window(plan, a.width, a.batch, sms, false, longest);
             const auto launch = [&](auto args) {
-                if (vector)
-                    launch_scoring_window<true>(args, plan, window, stream);
-                else
-                    launch_scoring_window<false>(args, plan, window, stream);
+                if (args.keys_fp8) {
+                    if (vector)
+                        launch_scoring_window<true, true>(args, plan, window, stream);
+                    else
+                        launch_scoring_window<false, true>(args, plan, window, stream);
+                } else {
+                    if (vector)
+                        launch_scoring_window<true, false>(args, plan, window, stream);
+                    else
+                        launch_scoring_window<false, false>(args, plan, window, stream);
+                }
             };
             if constexpr (Arguments::ragged) {
                 if (const auto row = single_segment_indexer_window(a, offsets)) {

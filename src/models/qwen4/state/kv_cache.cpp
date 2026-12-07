@@ -1,11 +1,21 @@
 #include "models/qwen4/state/kv_cache.h"
+#include "ninfer/observability/kvmem_telemetry.h"
+
+#include <cstdlib>
 
 #include <stdexcept>
 
 namespace ninfer::models::qwen4 {
+bool qsa_indexer_fp8_enabled() noexcept {
+    const char* env = std::getenv("NINFER_QSA_INDEXER_FP8");
+    return env && env[0] == '1';
+}
+
 QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, const QsaConfig& config, std::uint32_t layers,
                               std::uint32_t max_context, std::int32_t table_rows,
                               KvCacheStorage storage, bool split) {
+    const bool indexer_fp8  = qsa_indexer_fp8_enabled();
+    const DType index_dtype = indexer_fp8 ? DType::FP8_E4M3FN : DType::BF16;
     const auto head_dim = dimension(config.head_dim), kv_heads = dimension(config.kv_heads);
     const auto schema        = paged_kv_storage_layout(storage, head_dim);
     const auto page_capacity = (max_context + 63) / 64;
@@ -22,7 +32,7 @@ QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, const QsaConfig& config, s
             if (schema.value.has_scale())
                 geometry.planes.push_back(
                     {schema.value.scale_dtype, schema.value.scale_leading_extent, kv_heads, 256, 1});
-            geometry.planes.push_back({DType::BF16, dimension(config.index_dim),
+            geometry.planes.push_back({index_dtype, dimension(config.index_dim),
                                        dimension(config.index_kv_heads), 256, config.compression});
         }
         const auto pages  = plan_kv_page_layout(geometry);
@@ -61,13 +71,16 @@ QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, const QsaConfig& config, s
     for (std::uint32_t i = 0; i < layers; ++i)
         layer_tables.push_back(plan_kv_execution_tables(builder, {page_capacity, table_rows}));
 
-    // 2) Dedicated 10-layer QSA Indexer Key geometry (40 KiB/page, always VRAM-resident).
+    // 2) Dedicated 10-layer QSA Indexer Key geometry (40 KiB BF16 or 20 KiB FP8 per page).
     KVPageGeometry indexer_geometry;
     for (std::uint32_t i = 0; i < layers; ++i)
-        indexer_geometry.planes.push_back({DType::BF16, dimension(config.index_dim),
+        indexer_geometry.planes.push_back({index_dtype, dimension(config.index_dim),
                                            dimension(config.index_kv_heads), 256,
                                            config.compression});
     const auto indexer_pages  = plan_kv_page_layout(indexer_geometry);
+    auto& attr = ninfer::optimization_attribution_telemetry();
+    attr.indexer_fp8_enabled.store(indexer_fp8 ? 1 : 0, std::memory_order_relaxed);
+    attr.indexer_page_bytes.store(indexer_pages.page_bytes, std::memory_order_relaxed);
     const auto indexer_tables = plan_kv_execution_tables(builder, {page_capacity, table_rows});
 
     return {.pages            = kv_layer_pages,

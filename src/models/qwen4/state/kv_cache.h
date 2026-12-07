@@ -36,6 +36,8 @@ struct QsaCacheLayout {
     bool split = false;
 };
 
+[[nodiscard]] bool qsa_indexer_fp8_enabled() noexcept;
+
 [[nodiscard]] QsaCacheLayout plan_qsa_cache(LayoutBuilder&, const QsaConfig&, std::uint32_t layers,
                                             std::uint32_t max_context, std::int32_t table_rows,
                                             KvCacheStorage, bool split = false);
