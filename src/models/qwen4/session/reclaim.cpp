@@ -267,6 +267,37 @@ std::shared_ptr<Demotion> demotion_for_group(const SessionImpl& session,
                 low = middle + 1;
         }
         count = low;
+        if (needs_kv && !needs_state && count < candidates.size() &&
+            !candidates[count - 1].image.valid()) {
+            // Batch KV page demotion within the same pool/cohort to prevent 1-page (40 KiB)
+            // thrashing when all cached checkpoints on L2 are Tier-2 reused.
+            constexpr std::size_t kMinKvBatchPages     = 256;
+            constexpr std::size_t kMaxKvBatchCopyBytes = 32ULL << 20;
+            const auto target_pool                     = candidates[count - 1].page.pool_id;
+            std::size_t host_free_bytes                = 0;
+            for (const auto& r : session.directory.records().ranks()) {
+                if (!r.host_bytes) continue;
+                const auto u = session.directory.records()
+                                   .pool({r.rank, context::ContextMemory::Host})
+                                   .usage();
+                host_free_bytes += u.free_block_bytes + u.free_class_bytes;
+            }
+            std::size_t base_copy = 0;
+            for (std::size_t i = 0; i < count; ++i) base_copy += candidates[i].copy_bytes;
+            const std::size_t copy_budget =
+                (host_free_bytes >= (256ULL << 10))
+                    ? std::max(base_copy, std::min(kMaxKvBatchCopyBytes, host_free_bytes / 2))
+                    : std::max(base_copy, kMaxKvBatchCopyBytes);
+            const std::size_t target_pages =
+                std::min(candidates.size(), std::max(count, kMinKvBatchPages));
+            std::size_t running_copy = base_copy;
+            while (count < target_pages && !candidates[count].image.valid() &&
+                   candidates[count].page.pool_id == target_pool) {
+                if (running_copy + candidates[count].copy_bytes > copy_budget) break;
+                running_copy += candidates[count].copy_bytes;
+                ++count;
+            }
+        }
     }
     auto plan     = std::make_shared<Demotion>();
     plan->owner   = &session;

@@ -375,8 +375,13 @@ void EngineCore<Instance>::publish_runtime_stats() {
             active_owner_lanes[req.continuation_owner] = static_cast<std::int32_t>(lane);
         }
     }
-    resources_.session_residency_snapshot(*instance_.session, active_owner_lanes,
-                                          snapshot.cache_sessions, 16);
+    const auto snap_now = Clock::now();
+    if (snap_now >= next_session_snapshot_at_) {
+        resources_.session_residency_snapshot(*instance_.session, active_owner_lanes,
+                                              cached_sessions_snapshot_, 16);
+        next_session_snapshot_at_ = snap_now + std::chrono::milliseconds(500);
+    }
+    snapshot.cache_sessions = cached_sessions_snapshot_;
     for (const auto& request : paused_) request_observations_.push_back(observe_request(*request));
     if (materializing_) request_observations_.push_back(observe_request(*materializing_->request));
     std::sort(request_observations_.begin(), request_observations_.end(),

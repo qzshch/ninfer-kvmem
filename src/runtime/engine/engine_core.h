@@ -832,6 +832,8 @@ private:
     std::vector<CommitPreview> commit_preview_;
     std::vector<std::uint64_t> lane_prefill_tokens_;
     std::vector<std::uint64_t> lane_decode_tokens_;
+    std::vector<RuntimeStats::CacheSessionResidency> cached_sessions_snapshot_;
+    Clock::time_point next_session_snapshot_at_{};
     RuntimeStats cumulative_stats_;
     RuntimeStats stats_snapshot_;
     EngineSnapshot published_snapshot_;

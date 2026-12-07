@@ -1492,8 +1492,15 @@ public:
                 if (!contains(excluded, victim.handle)) {
                     allowed.push_back(victim.handle);
                     if (!victim.priority.reused() && !waiting_ticket({&victim.handle, 1}) &&
-                        may_revoke({&victim.handle, 1}, cursor.rights))
-                        has_cold_allowed = true;
+                        may_revoke({&victim.handle, 1}, cursor.rights)) {
+                        bool has_dev = true;
+                        if constexpr (requires(const Session& s, Handle ch) {
+                                          s.checkpoint_has_device_data(ch);
+                                      }) {
+                            has_dev = session.checkpoint_has_device_data(victim.handle);
+                        }
+                        if (has_dev) has_cold_allowed = true;
+                    }
                 }
             }
         }
