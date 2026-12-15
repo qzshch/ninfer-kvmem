@@ -238,6 +238,7 @@ private:
     std::uint64_t current_epoch_               = 0;
     std::uint64_t current_write_epoch_         = 1;
     std::size_t patch_ring_pos_                = 0;
+    std::size_t xfer_patch_ring_pos_           = 0;
     std::size_t h2d_ring_pos_                  = 0;
     std::uint64_t d2h_next_gen_                = 1;
     std::uint32_t collect_seq_                 = 0;
@@ -270,7 +271,10 @@ private:
     PinnedHostBuffer collect_host_;
     DeviceBuffer patch_dev_;
     PinnedHostBuffer patch_host_;
+    DeviceBuffer xfer_patch_dev_;
+    PinnedHostBuffer xfer_patch_host_;
     CudaCompletionEvent readback_done_;
+    CudaCompletionEvent xfer_done_;
 
     std::vector<std::int64_t> host_offsets_;
     std::vector<std::uint8_t> table_resident_;

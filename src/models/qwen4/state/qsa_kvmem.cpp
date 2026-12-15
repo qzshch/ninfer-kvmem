@@ -4,8 +4,10 @@
 #include "ninfer/observability/kvmem_telemetry.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -67,7 +69,7 @@ QsaKvMem::QsaKvMem(DeviceContext& device, const QsaCacheLayout& layout, std::siz
       num_slots_(static_cast<std::uint32_t>(hot_vram_bytes / layer_stride_)),
       hot_vram_(device.device(), static_cast<std::size_t>(num_slots_) * layer_stride_),
       host_backing_(host_kv_bytes, 4096), bounce_d2h_(kSyncD2HBytes),
-      write_ready_event_(device), readback_done_(device),
+      write_ready_event_(device), readback_done_(device), xfer_done_(device),
       host_offsets_(static_cast<std::size_t>(max_rows_) * logical_pages_, -1),
       table_resident_(static_cast<std::size_t>(num_layers_) * static_cast<std::size_t>(max_rows_) *
                           logical_pages_,
@@ -173,8 +175,10 @@ QsaKvMem::QsaKvMem(DeviceContext& device, const QsaCacheLayout& layout, std::siz
 
     const std::size_t max_patches =
         std::max<std::size_t>(4096, std::size_t(max_rows_) * logical_pages_ * 2);
-    patch_dev_  = DeviceBuffer(device.device(), max_patches * sizeof(ops::QsaKvMemTablePatch));
-    patch_host_ = PinnedHostBuffer(max_patches * sizeof(ops::QsaKvMemTablePatch));
+    patch_dev_       = DeviceBuffer(device.device(), max_patches * sizeof(ops::QsaKvMemTablePatch));
+    patch_host_      = PinnedHostBuffer(max_patches * sizeof(ops::QsaKvMemTablePatch));
+    xfer_patch_dev_  = DeviceBuffer(device.device(), max_patches * sizeof(ops::QsaKvMemTablePatch));
+    xfer_patch_host_ = PinnedHostBuffer(max_patches * sizeof(ops::QsaKvMemTablePatch));
 
     prefill_bypass_enabled_ = env_bool("NINFER_QSA_KVMEM_PREFILL_BYPASS", true);
     twoq_enabled_           = env_bool("NINFER_QSA_KVMEM_2Q", true);
@@ -476,29 +480,37 @@ void QsaKvMem::apply_patches(std::uint32_t layer,
                              std::span<const ops::QsaKvMemTablePatch> patches,
                              CudaExecutionView cuda) {
     if (patches.empty()) return;
-    const std::size_t cap = patch_host_.size() / sizeof(ops::QsaKvMemTablePatch);
+    // Isolate transfer-stream patches from compute-stream patches to prevent dual-stream
+    // overwrite of patch_host_/patch_dev_ when ContextMigration overlaps with compute=1.
+    const bool on_transfer = (cuda.stream() != device_->stream());
+    auto& p_host           = on_transfer ? xfer_patch_host_ : patch_host_;
+    auto& p_dev            = on_transfer ? xfer_patch_dev_ : patch_dev_;
+    auto& p_pos            = on_transfer ? xfer_patch_ring_pos_ : patch_ring_pos_;
+    auto& p_done           = on_transfer ? xfer_done_ : readback_done_;
+
+    const std::size_t cap = p_host.size() / sizeof(ops::QsaKvMemTablePatch);
     std::size_t offset    = 0;
     auto& mat             = kv_tables_->matrix(layer);
     const auto stride     = mat.nb[1] / static_cast<std::int64_t>(sizeof(std::int64_t));
     while (offset < patches.size()) {
-        if (patch_ring_pos_ >= cap) {
-            readback_done_.record(cuda.stream());
-            readback_done_.synchronize();
-            patch_ring_pos_ = 0;
+        if (p_pos >= cap) {
+            p_done.record(cuda.stream());
+            p_done.synchronize();
+            p_pos = 0;
         }
-        const std::size_t n        = std::min(cap - patch_ring_pos_, patches.size() - offset);
-        const std::size_t byte_off = patch_ring_pos_ * sizeof(ops::QsaKvMemTablePatch);
+        const std::size_t n        = std::min(cap - p_pos, patches.size() - offset);
+        const std::size_t byte_off = p_pos * sizeof(ops::QsaKvMemTablePatch);
         const std::size_t bytes    = n * sizeof(ops::QsaKvMemTablePatch);
-        std::memcpy(static_cast<std::byte*>(patch_host_.data()) + byte_off,
+        std::memcpy(static_cast<std::byte*>(p_host.data()) + byte_off,
                     patches.data() + offset, bytes);
-        copy_bytes_async(patch_dev_.span().subspan(byte_off, bytes),
-                         patch_host_.span().subspan(byte_off, bytes), cuda);
+        copy_bytes_async(p_dev.span().subspan(byte_off, bytes),
+                         p_host.span().subspan(byte_off, bytes), cuda);
         ops::qsa_kvmem_patch_table(
             static_cast<std::int64_t*>(mat.data), stride,
             reinterpret_cast<const ops::QsaKvMemTablePatch*>(
-                static_cast<const std::byte*>(patch_dev_.data()) + byte_off),
+                static_cast<const std::byte*>(p_dev.data()) + byte_off),
             static_cast<std::uint32_t>(n), cuda);
-        patch_ring_pos_ += n;
+        p_pos += n;
         offset += n;
     }
 }
@@ -517,8 +529,9 @@ void QsaKvMem::flush_d2h_batch(std::span<const PendingCopy> items, CudaExecution
                                          layer_stride_),
                 cuda);
         }
-        readback_done_.record(cuda.stream());
-        readback_done_.synchronize();
+        auto& done_ev = (cuda.stream() != device_->stream()) ? xfer_done_ : readback_done_;
+        done_ev.record(cuda.stream());
+        done_ev.synchronize();
         const auto* base = static_cast<const std::byte*>(bounce_d2h_.data());
         for (std::size_t i = 0; i < n; ++i) {
             const auto& it = items[pos + i];
@@ -1114,7 +1127,50 @@ void QsaKvMem::materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectA
         if (total_cols > 32) {
             CUDA_CHECK(cudaMemsetAsync(dev_base, 0, 256 + 2 * bmp_bytes, cuda.stream()));
         }
+        // [QSA-DIAG] 诊断开关 NINFER_QSA_DIAG=1（默认关闭，行为不变）；打印低频采样，避免拖慢/刷爆日志
+        static const bool qsa_diag = [] {
+            const char* e = std::getenv("NINFER_QSA_DIAG");
+            return e != nullptr && e[0] == '1';
+        }();
+        bool qsa_diag_verbose = false;
+        if (qsa_diag) {
+            static std::atomic<std::uint64_t> qsa_diag_n{0};
+            const std::uint64_t dn = qsa_diag_n.fetch_add(1, std::memory_order_relaxed);
+            qsa_diag_verbose = (dn < 5u) || (dn % 2000u == 0u);
+            if (qsa_diag_verbose) {
+                std::fprintf(stderr,
+                    "[QSA-DIAG] collect ENTER n=%llu seq=%u total_cols=%d bitmap_words=%d max_rows=%d "
+                    "logical_pages=%d page_bytes=%zu bmp_bytes=%zu mis_off=%zu\n",
+                    (unsigned long long)dn, expected, total_cols, (int)bitmap_words_, max_rows_,
+                    (int)logical_pages_, (std::size_t)layer_stride_, (std::size_t)bmp_bytes,
+                    (std::size_t)mapped_mis_off_);
+                std::fprintf(stderr,
+                    "[QSA-DIAG]   dev_base=%p mod16=%zu | mapped_dev=%p mod16=%zu | mapped_host=%p mod16=%zu\n",
+                    (void*)dev_base, (std::size_t)(reinterpret_cast<std::uintptr_t>(dev_base) % 16u),
+                    (void*)mapped_dev_, (std::size_t)(reinterpret_cast<std::uintptr_t>(mapped_dev_) % 16u),
+                    (void*)mapped_host_, (std::size_t)(reinterpret_cast<std::uintptr_t>(mapped_host_) % 16u));
+                std::fflush(stderr);
+            }
+            const cudaError_t pre = cudaStreamQuery(cuda.stream());
+            if (pre != cudaSuccess && pre != cudaErrorNotReady) {
+                std::fprintf(stderr,
+                    "[QSA-DIAG] PRE-COLLECT STREAM DIRTY n=%llu: %s(%d) => 真凶在 collect 之前的 kernel\n",
+                    (unsigned long long)dn, cudaGetErrorName(pre), (int)pre);
+                std::fflush(stderr);
+                throw std::runtime_error(std::string("QsaKvMem: pre-collect stream dirty: ") +
+                                         cudaGetErrorString(pre));
+            }
+        }
+
         ops::qsa_kvmem_collect_missing(args, cuda);
+        if (qsa_diag) {
+            const cudaError_t la = cudaGetLastError();
+            if (la != cudaSuccess) {
+                std::fprintf(stderr, "[QSA-DIAG] collect LAUNCH error: %s(%d)\n",
+                             cudaGetErrorName(la), (int)la);
+                std::fflush(stderr);
+            }
+        }
 
         // Spin-poll mapped host seq_done (0 cudaMemcpyAsync, 0 cudaEventSynchronize!).
         auto* host_seq = reinterpret_cast<std::uint32_t*>(mapped_host_);
@@ -1129,6 +1185,17 @@ void QsaKvMem::materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectA
                     throw std::runtime_error("QsaKvMem: mapped collect completed without seq update");
                 }
                 if (q != cudaErrorNotReady) {
+                    std::fprintf(stderr,
+                        "[QSA-DIAG] collect FAIL @spins=%llu err=%s(%d) seq=%u total_cols=%d "
+                        "bitmap_words=%d max_rows=%d logical_pages=%d\n",
+                        (unsigned long long)spins, cudaGetErrorName(q), (int)q, expected,
+                        total_cols, (int)bitmap_words_, max_rows_, (int)logical_pages_);
+                    std::fprintf(stderr,
+                        "[QSA-DIAG]   dev_base=%p mod16=%zu | mapped_dev=%p mod16=%zu | mapped_host=%p mod16=%zu\n",
+                        (void*)dev_base, (std::size_t)(reinterpret_cast<std::uintptr_t>(dev_base) % 16u),
+                        (void*)mapped_dev_, (std::size_t)(reinterpret_cast<std::uintptr_t>(mapped_dev_) % 16u),
+                        (void*)mapped_host_, (std::size_t)(reinterpret_cast<std::uintptr_t>(mapped_host_) % 16u));
+                    std::fflush(stderr);
                     throw std::runtime_error(std::string("QsaKvMem: stream error during collect: ") +
                                              cudaGetErrorString(q));
                 }
