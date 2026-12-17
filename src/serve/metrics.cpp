@@ -682,6 +682,16 @@ std::string Metrics::render(const EngineSnapshot& snapshot, const ServiceSnapsho
               "Whether QsaKvMem Prefill cold-demote bypass ring is enabled.");
         gauge("kvmem_l1_twoq_enabled", kvmem.twoq_enabled ? 1 : 0,
               "Whether QsaKvMem 2Q probation-to-protected admission is enabled.");
+        gauge("kvmem_l1_page_tokens", kvmem.page_tokens,
+              "QsaKvMem L1 KV page granularity in tokens (16 or 64).");
+        gauge("kvmem_l1_prefill_warmup_enabled", kvmem.prefill_warmup_enabled ? 1 : 0,
+              "Whether QsaKvMem final Prefill chunk hotspot warmup is enabled.");
+        counter("kvmem_l1_prefill_warmup_promotions_total", kvmem.prefill_warmup_promotions,
+                "QsaKvMem L1 cold Prefill slots promoted to hot during final Prefill chunk.");
+        gauge("kvmem_l1_recent_window_tokens", kvmem.recent_window_tokens,
+              "QsaKvMem L1 trailing local window protected from CLOCK eviction (tokens).");
+        counter("kvmem_l1_recent_window_skips_total", kvmem.recent_window_skips,
+                "QsaKvMem L1 CLOCK eviction skips due to recent/local window protection.");
         gauge("kvmem_l1_copy_threads", kvmem.copy_threads,
               "Configured QsaKvMem parallel CPU memcpy thread count.");
     }

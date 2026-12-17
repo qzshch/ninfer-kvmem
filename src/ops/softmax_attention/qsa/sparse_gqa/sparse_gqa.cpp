@@ -178,17 +178,19 @@ void sparse_gqa(const Tensor& query, const Tensor& gate, const ConstPagedKVBatch
     v.dense(out, DType::BF16, {256, query_heads, tokens, rows}, 16, "output");
     v.require(cache.head_dim == 256, "cache geometry");
     const auto layout = paged_kv_storage_layout(cache.storage, 256);
+    const auto pt     = cache.k_pages.records.page_tokens;
+    v.require(pt == 64 || pt == 16, "page_tokens must be 16 or 64");
     const auto plane  = [&](const ConstPagedPlaneView& data, const ConstPagedPlaneView& scales,
                            PagedKVVectorLayout format) {
         common::operand::paged_plane(
-            data, format.data_dtype, {format.data_leading_extent, 64, kv_heads},
+            data, format.data_dtype, {format.data_leading_extent, static_cast<int>(pt), kv_heads},
             dtype_size(format.data_dtype), "qsa_sparse_gqa", "cache data", execution.device());
         common::operand::same_paged_records(cache.k_pages, data, "qsa_sparse_gqa", "cache");
-        v.require(data.records.page_tokens == 64 && data.plane.geometry.tokens_per_row == 1,
+        v.require(data.records.page_tokens == pt && data.plane.geometry.tokens_per_row == 1,
                    "record geometry");
         if (format.has_scale()) {
             common::operand::paged_plane(scales, format.scale_dtype,
-                                          {format.scale_leading_extent, 64, kv_heads},
+                                          {format.scale_leading_extent, static_cast<int>(pt), kv_heads},
                                           dtype_size(format.scale_dtype), "qsa_sparse_gqa",
                                           "cache scales", execution.device());
             common::operand::same_paged_records(data, scales, "qsa_sparse_gqa", "scales");

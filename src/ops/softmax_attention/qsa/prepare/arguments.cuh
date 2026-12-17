@@ -64,6 +64,7 @@ struct PrepareArguments {
     const int* live_rows = nullptr;
     int token_begin = 0, row_begin = 0;
     std::int64_t rope_axis_stride = 0, rope_row_stride = 0;
+    int kv_page_shift = 6, kv_page_mask = 63;
 };
 
 struct RaggedPrepareArguments : PrepareArguments {

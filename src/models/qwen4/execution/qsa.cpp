@@ -167,7 +167,8 @@ void QsaRun::execute(const QsaSubmit& submit) {
     } else if (submit) {
         const auto pages =
             static_cast<std::uint32_t>(cache_.main.k_pages.records.page_offsets.ne[0]);
-        submit(readout(ops::ContextBucketRange::through(pages * kPagedKVPageSize)));
+        const auto pt = cache_.main.k_pages.records.page_tokens;
+        submit(readout(ops::ContextBucketRange::through(pages * pt)));
     } else {
         const auto bucket = ops::select_context_bucket(std::max(1U, batch_.max_visible_tokens));
         const auto call   = bind_readout();

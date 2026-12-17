@@ -42,9 +42,12 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
                          plan.splits,
                          plan.key_rows,
                          0};
-    a.union_tiles      = static_cast<SparseGqaUnionTile*>(scratch.union_tiles.data);
-    a.min_split_tiles  = plan.min_split_tiles;
-    a.direct_single    = plan.direct_single;
+    a.union_tiles           = static_cast<SparseGqaUnionTile*>(scratch.union_tiles.data);
+    a.min_split_tiles       = plan.min_split_tiles;
+    a.direct_single         = plan.direct_single;
+    const auto pt           = cache.k_pages.records.page_tokens;
+    a.blocks_per_page_shift = (pt == 16u) ? 2 : 4;
+    a.blocks_per_page_mask  = (pt == 16u) ? 3 : 15;
     const auto aligned = [](const ConstPagedPlaneView& t) {
         return common::operand::aligned(t.data(), 16) && t.row_stride_bytes() % 16 == 0 &&
                t.head_stride_bytes() % 16 == 0 && t.plane.tensor.region.alignment % 16 == 0;

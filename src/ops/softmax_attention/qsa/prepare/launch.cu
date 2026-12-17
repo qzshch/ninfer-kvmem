@@ -88,6 +88,9 @@ PrepareArguments prepare_arguments(const QsaKvProjectionView& p,
         p.key.ne[1],
         params.rms_epsilon,
         {}};
+    const auto main_pt = cache.main.k_pages.records.page_tokens;
+    a.kv_page_shift    = (main_pt == 16u) ? 4 : 6;
+    a.kv_page_mask     = static_cast<int>(main_pt - 1u);
     if constexpr (Ragged) {
         a.rope_axis_stride = rope.nb[1] / std::int64_t(sizeof(std::int32_t));
         a.rope_row_stride  = rope.nb[2] / std::int64_t(sizeof(std::int32_t));

@@ -74,9 +74,10 @@ __device__ __forceinline__ void prepare_kv(const PrepareArguments& a, int head, 
                                            int lane, float2 sc, float* scratch = nullptr) {
     const auto m          = t + std::int64_t(b) * a.tokens;
     const int p           = a.positions[m];
-    const auto page       = a.tables[p / 64 + std::int64_t(a.table_rows[b]) * a.table_stride];
-    auto* key             = a.keys.at(p % 64, head, page);
-    auto* value           = a.values.at(p % 64, head, page);
+    const auto page       = a.tables[(p >> a.kv_page_shift) + std::int64_t(a.table_rows[b]) * a.table_stride];
+    const int page_row    = p & a.kv_page_mask;
+    auto* key             = a.keys.at(page_row, head, page);
+    auto* value           = a.values.at(page_row, head, page);
     const auto* raw_key   = a.k + (m * KvHeads + head) * 256;
     const auto* raw_value = a.v + (m * KvHeads + head) * 256;
     if constexpr (Storage == KvCacheStorage::BFloat16) {
@@ -95,13 +96,13 @@ __device__ __forceinline__ void prepare_kv(const PrepareArguments& a, int head, 
         kv::normalized_hadamard_d256_inplace(values, lane);
         constexpr auto key_storage   = kPrepareCacheProfile<Storage>.key;
         constexpr auto value_storage = kPrepareCacheProfile<Storage>.value;
-        store_quantized<key_storage>(values, key, a.key_scales.at(p % 64, head, page), lane,
+        store_quantized<key_storage>(values, key, a.key_scales.at(page_row, head, page), lane,
                                      scratch);
 #pragma unroll
         for (int j = 0; j < 8; ++j) values[j] = __bfloat162float(raw_value[lane + 32 * j]);
         if constexpr (value_storage == KvCacheVectorFormat::Nvfp4Group16Ue4m3)
             kv::normalized_hadamard_d256_inplace(values, lane);
-        store_quantized<value_storage>(values, value, a.value_scales.at(p % 64, head, page), lane,
+        store_quantized<value_storage>(values, value, a.value_scales.at(page_row, head, page), lane,
                                        scratch);
     }
 }
@@ -200,7 +201,8 @@ __device__ __forceinline__ void prepare_kv_vector(const PrepareArguments& a, int
                                                   int lane, const float2* coefficients) {
     const auto m      = t + std::int64_t(b) * a.tokens;
     const int p       = a.positions[m];
-    const auto page   = a.tables[p / 64 + std::int64_t(a.table_rows[b]) * a.table_stride];
+    const auto page   = a.tables[(p >> a.kv_page_shift) + std::int64_t(a.table_rows[b]) * a.table_stride];
+    const int page_row = p & a.kv_page_mask;
     const auto* key   = a.k + (m * KvHeads + head) * 256;
     const auto* value = a.v + (m * KvHeads + head) * 256;
     float x[8];
@@ -209,11 +211,11 @@ __device__ __forceinline__ void prepare_kv_vector(const PrepareArguments& a, int
     else
         vector_norm_rotate<256, false>(key, a.wk, a.epsilon, coefficients, lane, x);
     if constexpr (Storage == KvCacheStorage::BFloat16) {
-        store_16bit_contiguous<false>(x, a.keys.at(p % 64, head, page), lane);
+        store_16bit_contiguous<false>(x, a.keys.at(page_row, head, page), lane);
     } else {
         kv::normalized_hadamard_d256_contiguous_inplace(x, lane);
         store_quantized_contiguous<kPrepareCacheProfile<Storage>.key>(
-            x, a.keys.at(p % 64, head, page), a.key_scales.at(p % 64, head, page), lane);
+            x, a.keys.at(page_row, head, page), a.key_scales.at(page_row, head, page), lane);
     }
     const auto v = reinterpret_cast<const uint4*>(value)[lane];
     const unsigned words[4]{v.x, v.y, v.z, v.w};
@@ -221,12 +223,12 @@ __device__ __forceinline__ void prepare_kv_vector(const PrepareArguments& a, int
     for (int j = 0; j < 8; ++j)
         x[j] = __uint_as_float(((words[j / 2] >> (16 * (j % 2))) & 0xffff) << 16);
     if constexpr (Storage == KvCacheStorage::BFloat16)
-        store_16bit_contiguous<true>(x, a.values.at(p % 64, head, page), lane);
+        store_16bit_contiguous<true>(x, a.values.at(page_row, head, page), lane);
     else {
         if constexpr (kPrepareCacheProfile<Storage>.value == KvCacheVectorFormat::Nvfp4Group16Ue4m3)
             kv::normalized_hadamard_d256_contiguous_inplace(x, lane);
         store_quantized_contiguous<kPrepareCacheProfile<Storage>.value>(
-            x, a.values.at(p % 64, head, page), a.value_scales.at(p % 64, head, page), lane);
+            x, a.values.at(page_row, head, page), a.value_scales.at(page_row, head, page), lane);
     }
 }
 

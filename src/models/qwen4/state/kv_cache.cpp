@@ -11,9 +11,18 @@ bool qsa_indexer_fp8_enabled() noexcept {
     return env && env[0] == '1';
 }
 
+std::uint32_t qsa_kvmem_page_tokens() noexcept {
+    const char* env = std::getenv("NINFER_QSA_KVMEM_PAGE_TOKENS");
+    if (env && *env) {
+        const unsigned long v = std::strtoul(env, nullptr, 10);
+        if (v == 16ul || v == 64ul) return static_cast<std::uint32_t>(v);
+    }
+    return 16u;
+}
+
 QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, const QsaConfig& config, std::uint32_t layers,
                               std::uint32_t max_context, std::int32_t table_rows,
-                              KvCacheStorage storage, bool split) {
+                              KvCacheStorage storage, bool split, std::uint32_t kv_page_tokens) {
     const bool indexer_fp8  = qsa_indexer_fp8_enabled();
     const DType index_dtype = indexer_fp8 ? DType::FP8_E4M3FN : DType::BF16;
     const auto head_dim = dimension(config.head_dim), kv_heads = dimension(config.kv_heads);
@@ -52,9 +61,15 @@ QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, const QsaConfig& config, s
     }
 
     // Split physical layout:
-    // 1) Per-layer K/V geometry (~51.4 KiB/layer in k8v4), replicated across `layers`
-    //    independent GPU execution tables (`layer_tables[0..layers-1]`).
+    // 1) Per-layer K/V geometry (16-tok ~12.75 KiB/layer or 64-tok ~51 KiB/layer in k8v4),
+    //    replicated across `layers` independent GPU execution tables (`layer_tables[0..layers-1]`).
+    if (kv_page_tokens != 16u && kv_page_tokens != kPagedKVPageSize) {
+        throw std::invalid_argument("QSA split KV page_tokens must be 16 or 64");
+    }
+    const std::uint32_t subpages_per_record = kPagedKVPageSize / kv_page_tokens;
+    const auto kv_page_capacity = page_capacity * subpages_per_record;
     KVPageGeometry kv_layer_geometry;
+    kv_layer_geometry.page_tokens = kv_page_tokens;
     kv_layer_geometry.planes.push_back(
         {schema.key.data_dtype, schema.key.data_leading_extent, kv_heads, 256, 1});
     kv_layer_geometry.planes.push_back(
@@ -69,7 +84,7 @@ QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, const QsaConfig& config, s
     std::vector<KVExecutionTableLayout> layer_tables;
     layer_tables.reserve(layers);
     for (std::uint32_t i = 0; i < layers; ++i)
-        layer_tables.push_back(plan_kv_execution_tables(builder, {page_capacity, table_rows}));
+        layer_tables.push_back(plan_kv_execution_tables(builder, {kv_page_capacity, table_rows}));
 
     // 2) Dedicated 10-layer QSA Indexer Key geometry (40 KiB BF16 or 20 KiB FP8 per page).
     KVPageGeometry indexer_geometry;
@@ -84,7 +99,7 @@ QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, const QsaConfig& config, s
     const auto indexer_tables = plan_kv_execution_tables(builder, {page_capacity, table_rows});
 
     return {.pages            = kv_layer_pages,
-            .record_bytes     = kv_layer_pages.page_bytes * layers,
+            .record_bytes     = kv_layer_pages.page_bytes * layers * subpages_per_record,
             .record_alignment = kv_layer_pages.alignment,
             .layer_tables     = layer_tables,
             .tables           = layer_tables.front(),

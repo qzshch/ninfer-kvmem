@@ -29,6 +29,11 @@ struct QsaKvMemTelemetrySnapshot {
     bool prefill_bypass_enabled           = false;
     bool twoq_enabled                     = false;
     std::uint64_t copy_threads            = 1;
+    std::uint64_t page_tokens             = 64;
+    bool prefill_warmup_enabled           = false;
+    std::uint64_t prefill_warmup_promotions = 0;
+    std::uint64_t recent_window_tokens    = 0;
+    std::uint64_t recent_window_skips     = 0;
 };
 
 struct QsaKvMemLiveTelemetry {
@@ -55,6 +60,11 @@ struct QsaKvMemLiveTelemetry {
     std::atomic<std::uint64_t> prefill_bypass_enabled{0};
     std::atomic<std::uint64_t> twoq_enabled{0};
     std::atomic<std::uint64_t> copy_threads{1};
+    std::atomic<std::uint64_t> page_tokens{64};
+    std::atomic<std::uint64_t> prefill_warmup_enabled{0};
+    std::atomic<std::uint64_t> prefill_warmup_promotions{0};
+    std::atomic<std::uint64_t> recent_window_tokens{0};
+    std::atomic<std::uint64_t> recent_window_skips{0};
 
     [[nodiscard]] QsaKvMemTelemetrySnapshot snapshot() const noexcept {
         return {
@@ -78,9 +88,14 @@ struct QsaKvMemLiveTelemetry {
             .twoq_promotions         = twoq_promotions.load(std::memory_order_relaxed),
             .h2d_copy_ns             = h2d_copy_ns.load(std::memory_order_relaxed),
             .materialize_cpu_ns      = materialize_cpu_ns.load(std::memory_order_relaxed),
-            .prefill_bypass_enabled  = prefill_bypass_enabled.load(std::memory_order_relaxed) != 0,
-            .twoq_enabled            = twoq_enabled.load(std::memory_order_relaxed) != 0,
-            .copy_threads            = copy_threads.load(std::memory_order_relaxed),
+            .prefill_bypass_enabled    = prefill_bypass_enabled.load(std::memory_order_relaxed) != 0,
+            .twoq_enabled              = twoq_enabled.load(std::memory_order_relaxed) != 0,
+            .copy_threads              = copy_threads.load(std::memory_order_relaxed),
+            .page_tokens               = page_tokens.load(std::memory_order_relaxed),
+            .prefill_warmup_enabled    = prefill_warmup_enabled.load(std::memory_order_relaxed) != 0,
+            .prefill_warmup_promotions = prefill_warmup_promotions.load(std::memory_order_relaxed),
+            .recent_window_tokens      = recent_window_tokens.load(std::memory_order_relaxed),
+            .recent_window_skips       = recent_window_skips.load(std::memory_order_relaxed),
         };
     }
 };

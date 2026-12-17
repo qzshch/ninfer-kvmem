@@ -49,7 +49,7 @@ __global__ void collect_missing_decode_kernel(QsaKvMemCollectArgs a, std::int32_
              i += static_cast<std::int32_t>(blockDim.x)) {
             const std::int32_t blk = ids[i];
             if (blk < 0) continue;
-            const std::int32_t page = blk >> 4; // 64 tokens/page = 16 four-token blocks
+            const std::int32_t page = blk >> a.block_shift; // 4-tok blocks per page (shift 4=64tok, 2=16tok)
             if (page < 0 || page >= a.logical_pages) continue;
 
             const std::int32_t word_idx = row_bmp_base + (page >> 5);
@@ -71,7 +71,7 @@ __global__ void collect_missing_decode_kernel(QsaKvMemCollectArgs a, std::int32_
     __syncthreads();
 
     const std::uint32_t mc = *a.miss_count;
-    if (mc > 0u && a.mapped_used_bitmap) {
+    if ((mc > 0u || a.force_publish_used_bitmap) && a.mapped_used_bitmap) {
         for (std::int32_t i = static_cast<std::int32_t>(threadIdx.x); i < bmp_total;
              i += static_cast<std::int32_t>(blockDim.x)) {
             a.mapped_used_bitmap[i] = a.used_bitmap[i];
@@ -113,7 +113,7 @@ __global__ void collect_missing_kernel(QsaKvMemCollectArgs a, std::int32_t bitma
                      i += static_cast<std::int32_t>(blockDim.x)) {
                     const std::int32_t blk = ids[i];
                     if (blk < 0) continue;
-                    const std::int32_t page = blk >> 4; // 64 tokens/page = 16 four-token blocks
+                    const std::int32_t page = blk >> a.block_shift; // 4-tok blocks per page (shift 4=64tok, 2=16tok)
                     if (page < 0 || page >= a.logical_pages) continue;
 
                     const std::int32_t word_idx = row_bmp_base + (page >> 5);
@@ -148,13 +148,13 @@ __global__ void collect_missing_kernel(QsaKvMemCollectArgs a, std::int32_t bitma
         if (is_last) {
             const std::uint32_t mc       = *a.miss_count;
             const std::int32_t bmp_total = a.max_rows * bitmap_words;
-            if (mc > 0u) {
-                if (a.mapped_used_bitmap) {
-                    for (std::int32_t i = static_cast<std::int32_t>(threadIdx.x); i < bmp_total;
-                         i += static_cast<std::int32_t>(blockDim.x)) {
-                        a.mapped_used_bitmap[i] = a.used_bitmap[i];
-                    }
+            if ((mc > 0u || a.force_publish_used_bitmap) && a.mapped_used_bitmap) {
+                for (std::int32_t i = static_cast<std::int32_t>(threadIdx.x); i < bmp_total;
+                     i += static_cast<std::int32_t>(blockDim.x)) {
+                    a.mapped_used_bitmap[i] = a.used_bitmap[i];
                 }
+            }
+            if (mc > 0u) {
                 const std::uint32_t copy_n =
                     mc < a.mapped_inline_cap ? mc : a.mapped_inline_cap;
                 const std::uint32_t bounded = copy_n < a.max_misses ? copy_n : a.max_misses;

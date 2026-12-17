@@ -39,6 +39,8 @@ struct QsaKvMemCollectArgs {
     std::uint32_t* block_done_counter   = nullptr; // device ptr to 1 uint32_t (zeroed before launch)
     std::uint32_t mapped_inline_cap     = 0;
     std::uint32_t expected_seq          = 0;
+    std::int32_t block_shift            = 4; // 4 for 64-tok pages, 2 for 16-tok pages
+    bool force_publish_used_bitmap      = false;
 };
 
 // Scans qsa_indexer block_ids on GPU, builds per-row used_bitmap, and collects deduplicated

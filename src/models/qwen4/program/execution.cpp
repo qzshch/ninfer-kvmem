@@ -332,6 +332,9 @@ void RankProgramImpl::prepare_main() {
         const auto* fwd_for_writes = std::get_if<ForwardWork>(&f.request.work.operation);
         const bool is_prefill_work =
             fwd_for_writes && fwd_for_writes->kind == ForwardKind::Prefill;
+        const bool is_final_prefill_chunk =
+            is_prefill_work && fwd_for_writes->sample != SampleKind::None;
+        resources.kvmem->set_final_prefill_chunk(is_final_prefill_chunk);
         if (f.packed) {
             f.kvmem_writes.reserve(f.packed->segments.size());
             for (auto m : f.packed->segments) {

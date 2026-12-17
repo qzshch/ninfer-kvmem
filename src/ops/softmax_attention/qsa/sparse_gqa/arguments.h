@@ -50,6 +50,8 @@ struct SparseGqaArguments {
     std::int64_t begin;
     int min_split_tiles = 1;
     bool direct_single  = false;
+    int blocks_per_page_shift = 4;
+    int blocks_per_page_mask  = 15;
     SparseGqaUnionTile* union_tiles = nullptr;
 
     __device__ int table_row(std::int64_t q) const { return table_rows[q / tokens]; }

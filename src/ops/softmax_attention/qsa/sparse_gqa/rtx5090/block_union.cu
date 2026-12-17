@@ -154,14 +154,15 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void qsa_shared_kv(
     }
     __syncthreads();
     constexpr bool contiguous = Dense && !kSparseQuantized<Storage>;
-    // A full K2 prefix spans at most 32 pages. Each warp retains its own
+    const bool use_prefix_shfl = contiguous && (a.blocks_per_page_shift == 4);
+    // A full K2 prefix spans at most 32 pages at 64-tok. Each warp retains its own
     // page-table window across both K and V copies.
     long long prefix_page = 0;
-    if constexpr (contiguous)
+    if (use_prefix_shfl)
         if (lane * 64 < end)
             prefix_page = a.tables[std::int64_t(a.table_row(first)) * a.table_stride + lane];
     const auto address = [&](int start) {
-        if constexpr (contiguous) return;
+        if (use_prefix_shfl) return;
         const int i = threadIdx.x;
         if (i < N / 4 && start + 4 * i < end) {
             const int ordinal = start / 4 + i;
@@ -171,8 +172,8 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void qsa_shared_kv(
                 id               = block.id;
                 shared.mask[i]   = block.membership;
             }
-            const auto page = a.tables[std::int64_t(a.table_row(first)) * a.table_stride + id / 16];
-            const int row   = (id % 16) * 4;
+            const auto page = a.tables[std::int64_t(a.table_row(first)) * a.table_stride + (id >> a.blocks_per_page_shift)];
+            const int row   = (id & a.blocks_per_page_mask) * 4;
             s.addresses.key[i]   = page + row * a.key.row + head * a.key.head;
             s.addresses.value[i] = page + row * a.value.row + head * a.value.head;
             if constexpr (kSparseQuantized<Storage>) {
@@ -186,7 +187,7 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void qsa_shared_kv(
         __syncthreads();
     };
     const auto stage = [&]<bool Key>(int start) {
-        if constexpr (contiguous) {
+        if (use_prefix_shfl) {
             const auto plane = Key ? a.key : a.value;
             const auto page  = __shfl_sync(~0u, prefix_page, start / 64);
             for (int i = threadIdx.x; i < N * 32; i += Warps * 32) {

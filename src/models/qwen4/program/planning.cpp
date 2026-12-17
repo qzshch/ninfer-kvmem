@@ -13,12 +13,13 @@
 
 namespace ninfer::models::qwen4 {
 namespace {
-PersistentLayout persistent(const execution::ModelProfile& p, const EngineOptions& o) {
+PersistentLayout persistent(const execution::ModelProfile& p, const EngineOptions& o,
+                            std::uint32_t kv_page_tokens) {
     LayoutBuilder b;
     PersistentLayout out;
     out.state = plan_state_image(p.config, p.local.gdn, o.linear_state_dtype);
     out.main  = plan_qsa_cache(b, p.local.qsa, p.config.text.qsa_layers, o.max_context,
-                               o.max_concurrency, o.kv_cache, /*split=*/true);
+                               o.max_concurrency, o.kv_cache, /*split=*/true, kv_page_tokens);
     if (p.mtp)
         out.mtp = plan_qsa_cache(b, p.local.qsa, 1, o.max_context, o.max_concurrency,
                                  o.kv_cache, /*split=*/false);
@@ -114,7 +115,12 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     out.profile     = std::move(profile);
     out.shape       = describe_execution_shape(*out.profile, o);
     out.decode_routes = make_decode_routes(out.shape, *out.batches);
-    out.persistent = persistent(*out.profile, o);
+    out.kvmem = (out.profile->local.size == 1 && o.purpose == EnginePurpose::Generation)
+                    ? qsa_kvmem_config_from_env()
+                    : QsaKvMemConfig{};
+    const std::uint32_t kv_page_tokens =
+        out.kvmem.enabled ? qsa_kvmem_page_tokens() : kPagedKVPageSize;
+    out.persistent = persistent(*out.profile, o, kv_page_tokens);
     out.workspace  = runtime_workspace(*out.profile, out.shape, o, device.multiprocessor_count(),
                                        schedule);
     if (out.profile->config.text.ple) {
@@ -139,9 +145,6 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     if (out.profile->local.size > 1 && o.context_cache.host_capacity_bytes.value_or(0)) {
         throw std::invalid_argument("Qwen4 distributed context uses device-resident storage");
     }
-    out.kvmem = (out.profile->local.size == 1 && o.purpose == EnginePurpose::Generation)
-                    ? qsa_kvmem_config_from_env()
-                    : QsaKvMemConfig{};
     if (graph_probe && out.kvmem.enabled) {
         const auto min_bytes = std::max<std::size_t>(
             4ULL << 20, std::size_t(o.max_concurrency) * out.persistent.main.record_bytes);

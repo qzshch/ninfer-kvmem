@@ -96,8 +96,8 @@ sparse_gqa_addresses(const Arguments& a,
                                    ? (work.count == work.complete ? ordinal : a.ids[q * 512 + ordinal])
                                    : work.complete;
         const int table_row  = a.table_row(q);
-        const auto page      = a.tables[std::int64_t(table_row) * a.table_stride + g / 16];
-        const int row        = 4 * (g % 16);
+        const auto page      = a.tables[std::int64_t(table_row) * a.table_stride + (g >> a.blocks_per_page_shift)];
+        const int row        = 4 * (g & a.blocks_per_page_mask);
         s.addresses.key[i]   = page + head * a.key.head + row * a.key.row;
         s.addresses.value[i] = page + head * a.value.head + row * a.value.row;
         if constexpr (kSparseQuantized<Storage>) {
@@ -128,8 +128,8 @@ __device__ __forceinline__ SparseGqaWarpAddresses sparse_gqa_warp_addresses(cons
                                   ? (work.count == work.complete ? ordinal : a.ids[q * 512 + ordinal])
                                   : work.complete;
         const int table_row = a.table_row(q);
-        result.page         = a.tables[std::int64_t(table_row) * a.table_stride + g / 16];
-        result.row          = 4 * (g % 16);
+        result.page         = a.tables[std::int64_t(table_row) * a.table_stride + (g >> a.blocks_per_page_shift)];
+        result.row          = 4 * (g & a.blocks_per_page_mask);
     }
     return result;
 }

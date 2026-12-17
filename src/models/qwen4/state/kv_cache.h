@@ -37,10 +37,12 @@ struct QsaCacheLayout {
 };
 
 [[nodiscard]] bool qsa_indexer_fp8_enabled() noexcept;
+[[nodiscard]] std::uint32_t qsa_kvmem_page_tokens() noexcept;
 
 [[nodiscard]] QsaCacheLayout plan_qsa_cache(LayoutBuilder&, const QsaConfig&, std::uint32_t layers,
                                             std::uint32_t max_context, std::int32_t table_rows,
-                                            KvCacheStorage, bool split = false);
+                                            KvCacheStorage, bool split = false,
+                                            std::uint32_t kv_page_tokens = kPagedKVPageSize);
 
 class QsaCache {
 public:

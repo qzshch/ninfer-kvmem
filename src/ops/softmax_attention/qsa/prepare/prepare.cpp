@@ -64,17 +64,19 @@ void validate_kv(const detail::qsa::ViewValidation& v, const QsaKvProjectionView
     const auto& main = cache.main;
     v.require(main.head_dim == 256 && main.num_kv_heads == kv_heads, "cache geometry");
     const auto layout        = paged_kv_storage_layout(main.storage, 256);
+    const auto main_pt       = main.k_pages.records.page_tokens;
+    v.require(main_pt == 64 || main_pt == 16, "main page_tokens must be 16 or 64");
     const auto vector_planes = [&](const PagedPlaneView& data, const PagedPlaneView& scale,
                                    const PagedKVVectorLayout& schema) {
         common::operand::paged_plane(data, schema.data_dtype,
-                                     {schema.data_leading_extent, 64, kv_heads},
+                                     {schema.data_leading_extent, static_cast<int>(main_pt), kv_heads},
                                      dtype_size(schema.data_dtype), v.op, "cache data", v.device);
         common::operand::same_paged_records(main.k_pages, data, v.op, "cache");
-        v.require(data.records.page_tokens == 64 && data.plane.geometry.tokens_per_row == 1,
+        v.require(data.records.page_tokens == main_pt && data.plane.geometry.tokens_per_row == 1,
                   "main record geometry");
         if (schema.has_scale()) {
             common::operand::paged_plane(
-                scale, schema.scale_dtype, {schema.scale_leading_extent, 64, kv_heads},
+                scale, schema.scale_dtype, {schema.scale_leading_extent, static_cast<int>(main_pt), kv_heads},
                 dtype_size(schema.scale_dtype), v.op, "cache scale", v.device);
             common::operand::same_paged_records(data, scale, v.op, "scales");
         } else {
@@ -88,9 +90,9 @@ void validate_kv(const detail::qsa::ViewValidation& v, const QsaKvProjectionView
               "index pages dtype must be BF16 or FP8_E4M3FN");
     common::operand::paged_plane(cache.index.keys, idx_dtype, {128, 16, 1},
                                  dtype_size(idx_dtype), v.op, "index pages", v.device);
-    v.require(cache.index.keys.records.page_tokens == main.k_pages.records.page_tokens &&
-                  cache.index.keys.records.page_offsets.ne[0] ==
-                      main.k_pages.records.page_offsets.ne[0] &&
+    v.require(cache.index.keys.records.page_tokens == 64 &&
+                  main.k_pages.records.page_offsets.ne[0] * std::int64_t(main_pt) >=
+                      cache.index.keys.records.page_offsets.ne[0] * 64 &&
                   cache.index.keys.records.page_offsets.ne[1] ==
                       main.k_pages.records.page_offsets.ne[1],
               "index cache table dimensions");

@@ -43,8 +43,10 @@ struct QsaKvMemStats {
     std::uint64_t d2h_bytes               = 0;
     std::uint64_t prefill_bypass_reclaims = 0;
     std::uint64_t twoq_promotions         = 0;
-    std::uint64_t h2d_copy_ns             = 0;
-    std::uint64_t materialize_cpu_ns      = 0;
+    std::uint64_t h2d_copy_ns               = 0;
+    std::uint64_t materialize_cpu_ns        = 0;
+    std::uint64_t prefill_warmup_promotions = 0;
+    std::uint64_t recent_window_skips       = 0;
 };
 
 struct QsaKvMemConfig {
@@ -94,6 +96,7 @@ public:
 
     // Step-level active row hint for O(1) zero-sync fastpath in materialize().
     void set_active_rows(std::span<const std::int32_t> rows);
+    void set_final_prefill_chunk(bool is_final) noexcept { final_prefill_chunk_ = is_final; }
     [[nodiscard]] bool has_unmapped(std::uint32_t layer) const noexcept;
 
     // Execution hooks (called on compute stream inside QsaRun or segmented CUDA Graph):
@@ -148,18 +151,24 @@ private:
         bool active       = false;
     };
 
+    [[nodiscard]] std::size_t subpage_index(std::int64_t host_offset) const noexcept {
+        const std::size_t u   = static_cast<std::size_t>(host_offset);
+        const std::size_t rec = u / record_bytes_;
+        const std::size_t sub = (u % record_bytes_) / layer_stride_;
+        return rec * subpages_per_record_ + sub;
+    }
+
     [[nodiscard]] std::size_t flat_key(std::uint32_t layer,
                                        std::int64_t host_offset) const noexcept {
-        return static_cast<std::size_t>(layer) * max_host_pages_ +
-               (static_cast<std::size_t>(host_offset) / record_bytes_);
+        return static_cast<std::size_t>(layer) * max_host_subpages_ + subpage_index(host_offset);
     }
 
     [[nodiscard]] std::uint32_t find_resident(std::uint32_t layer,
                                               std::int64_t host_offset) const noexcept {
         if (host_offset < 0 || layer >= num_layers_) return kInvalidSlot;
-        const std::size_t page = static_cast<std::size_t>(host_offset) / record_bytes_;
-        if (page >= max_host_pages_) return kInvalidSlot;
-        return page_to_slot_[static_cast<std::size_t>(layer) * max_host_pages_ + page];
+        const std::size_t sub_idx = subpage_index(host_offset);
+        if (sub_idx >= max_host_subpages_) return kInvalidSlot;
+        return page_to_slot_[static_cast<std::size_t>(layer) * max_host_subpages_ + sub_idx];
     }
 
     void set_resident(std::uint32_t layer, std::int64_t host_offset,
@@ -183,8 +192,22 @@ private:
 
     [[nodiscard]] std::byte* host_layer_ptr(std::int64_t host_offset,
                                             std::uint32_t layer) noexcept {
-        return static_cast<std::byte*>(host_backing_.data()) + host_offset +
-               static_cast<std::size_t>(layer) * layer_stride_;
+        const std::size_t u   = static_cast<std::size_t>(host_offset);
+        const std::size_t rec = u / record_bytes_;
+        const std::size_t sub = (u % record_bytes_) / layer_stride_;
+        return static_cast<std::byte*>(host_backing_.data()) + rec * record_bytes_ +
+               (static_cast<std::size_t>(layer) * subpages_per_record_ + sub) * layer_stride_;
+    }
+
+    [[nodiscard]] bool is_in_recent_window(const HotSlot& slot) const noexcept {
+        if (recent_window_pages_ == 0u) return false;
+        for (const auto& [r, p] : slot.refs) {
+            if (r >= 0 && r < max_rows_) {
+                const std::uint32_t frontier = row_frontier_page_[static_cast<std::size_t>(r)];
+                if (p <= frontier && (frontier - p) < recent_window_pages_) return true;
+            }
+        }
+        return false;
     }
 
     [[nodiscard]] std::size_t resident_idx(std::uint32_t layer, std::int32_t row,
@@ -227,6 +250,9 @@ private:
     DeviceContext* device_                     = nullptr;
     context::ExecutionTableStorage* kv_tables_ = nullptr;
     std::uint32_t num_layers_                  = 0;
+    std::uint32_t page_tokens_                 = 64;
+    std::uint32_t subpages_per_record_         = 1;
+    std::int32_t block_shift_                  = 4;
     std::size_t layer_stride_                  = 0;
     std::size_t record_bytes_                  = 0;
     std::int32_t max_rows_                     = 0;
@@ -282,15 +308,21 @@ private:
     std::vector<std::int32_t> active_rows_;
 
     std::vector<HotSlot> slots_;
-    std::size_t max_host_pages_ = 0;
-    std::size_t resident_count_ = 0;
+    std::size_t max_host_pages_    = 0;
+    std::size_t max_host_subpages_ = 0;
+    std::size_t resident_count_    = 0;
     std::vector<std::uint32_t> page_to_slot_;
     std::vector<std::uint32_t> free_slots_;
     std::deque<std::pair<std::uint32_t, std::uint64_t>> cold_free_queue_;
+    std::vector<std::uint32_t> row_frontier_page_;
 
-    bool prefill_bypass_enabled_ = true;
-    bool twoq_enabled_           = true;
-    std::uint32_t copy_threads_  = 4;
+    bool prefill_bypass_enabled_    = true;
+    bool twoq_enabled_              = true;
+    bool prefill_warmup_enabled_    = true;
+    bool final_prefill_chunk_       = false;
+    std::uint32_t recent_window_tokens_ = 512;
+    std::uint32_t recent_window_pages_  = 0;
+    std::uint32_t copy_threads_         = 4;
 
     struct CopyJob {
         bool is_h2d              = true;
