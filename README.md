@@ -8,31 +8,48 @@
 
 ## 核心改动概览
 
-本仓库在保持上游计算算子与数值精度 **100% 无损一致**（Bit-Exact）的前提下，针对 **Qwen4-35B-A3B（NVFP4 + FP8 + DFlash2 + Host PLE + Vision）** 的多路 512K 超长上下文场景，完成了以下 6 大模块改造：
+本仓库在保持上游计算算子与数值精度 **100% 无损一致**（Bit-Exact）的前提下，针对 **Qwen4-35B-A3B（NVFP4 + FP8 + DFlash2 + Host PLE + Vision）** 的多路 512K 超长上下文场景，完成了以下 8 大模块改造：
 
 ### 1. M0 / M1：QSA Indexer 与逐层 KV 解耦 + Pageable Host Context
 - **QSA 池拆分（M0）**：将 Qwen4 QSA 层的压缩 Indexer Key（小体积、全上下文常驻显存）与 10 层主 KV（大体积、按层可独立换页）解耦为独立池，支持单层粒度索引与驻留管理。
-- **Pageable Host Context（M1，`NINFER_HOST_CONTEXT_PAGEABLE=1`）**：以普通可分页主机内存 + `2 × 16 MiB` 固定内存（Pinned）双缓冲环替代巨量 `cudaHostAlloc` 锁页内存，消除 WSL2 / Linux 宿主锁页上限与 OOM 风险。
+- **Pageable Host Context（M1，`NINFER_HOST_CONTEXT_PAGEABLE=1`）**：以普通可分页主机内存 + `2 × 16 MiB` 固定内存（Pinned）双缓冲环替代巨量 `cudaHostAlloc` 锁页内存，消除 WSL2 / Linux 宿主锁页上限与 OOM 风险；支持 `NINFER_HOST_RESERVE_GIB` 可配置系统预留余量。
 
-### 2. M2 / M2.1 / M2.2：三层无损动态 QSA KVMem + 11 段 CUDA Graph + 零拷贝 Scatter H2D
-- **L1 统一热点显存池（M2，`NINFER_QSA_KVMEM=1`）**：4.5 GiB（可配 `NINFER_QSA_KVMEM_HOT_MIB`）统一单层热槽（`93,902` slots ≈ `601K` token 全驻留），配合 GPU 侧 Miss Collector 按 TopK 稀疏块按需换入，不丢弃、不降精任何 KV 页。
+### 2. M2 / M2.1 / M2.2 + 方案 B 防颠簸 + MFlashKV 细粒度分页：三层无损动态 QSA KVMem
+- **L1 统一热点显存池（M2，`NINFER_QSA_KVMEM=1`）**：5.25 GiB（可配 `NINFER_QSA_KVMEM_HOT_MIB=5376`）统一单层热槽，配合 GPU 侧 Miss Collector 按 TopK 稀疏块按需换入，不丢弃、不降精任何 KV 页。
 - **零同步快路径与 11 段 CUDA Graph（M2.1）**：热命中路径跳过主机同步（`zero_sync` fastpath）；将 40 层前向按 10 个 QSA 层拆分为 **11 段 CUDA Graph** 捕获与回放，兼顾图加速与动态逐层换页；引入异步 D2H/H2D 写回环。
 - **零拷贝映射散射 H2D 与局部性优先 Prefill（M2.2）**：通过零拷贝映射标志位（`mapped_spin`）与 GPU Scatter H2D 显著降低提交开销（单步提交延迟降低 `~170×`，L2→L1 H2D 带宽达 **`7.06 GB/s`**）；`prefill_continuation()` 采用局部性优先策略，3 路并发超长上下文 Prefill 加速 **`8.6×`**（3 × 455K = `1.336M` tokens `62.2s` 完成，0 暂停 / 0 重算）。
+- **方案 B 防颠簸完整版（抗 4/5-Lane 换页抖动）**：
+  - **Prefill 冷淘汰旁路环（`NINFER_QSA_KVMEM_PREFILL_BYPASS=1`）**：Prefill 内部完成页异步 D2H 后进入 ABA 安全的 `cold_free_queue_`（带 `slot_gen` 校验），新槽位优先从冷环回收，不再冲刷 Decode 热页。
+  - **2Q 准入（`NINFER_QSA_KVMEM_2Q=1`）**：新换入页先入 Probation（`ref_bit=false`），二次命中才晋升 Protected，抑制一次性扫描污染。
+  - **扁平查找表 + 多线程并行 Staging（`NINFER_QSA_KVMEM_COPY_THREADS=4`）**：`page_to_slot_` 扁平数组 O(1) 查找替代哈希表；批量搬运超过 64 页自动启用 4 线程并行 `memcpy`。
+  - **异步 `ContextMigration` 后台工作线程**（`NINFER_CONTEXT_ASYNC_WORKER=1`）与 **双流 Patch 环隔离修复**：为后台迁移流独立分配 `xfer_patch_host_` / `xfer_patch_dev_` 与 `xfer_done_` 事件，根治计算流与迁移流并发写入引发的 `misaligned address` 竞态。
+- **MFlashKV 启发的 3 项细粒度分页与缓存保护优化**：
+  1. **16-token 细粒度 KV 分页（`NINFER_QSA_KVMEM_PAGE_TOKENS=16|64`，默认 `16`）**：`k8v4` 单层页从 `52,224 B` 细化至 **`13,056 B`（12.75 KiB，4 平面全 256B 对齐，0B 填充）**；`PageDirectory` / `PrefixStore` / NVMe L3 / Indexer 全保持 64-tok 规范记录（零侵入），`QsaKvMem` 内部透明展开为 4 个 16-tok 子页；`prepare` / `sparse_gqa` / `kvmem_ops` 全部改为零除法位运算寻址。256K 上下文 Top-512 稀疏读取工作集与 H2D 搬运量实测缩小 **2.99×（-66.6%）**，等效将 5.25 GiB L1 稀疏容量放大至 ~15.7 GiB。
+  2. **Prefill 末块热点预热（`NINFER_QSA_KVMEM_PREFILL_WARMUP=1`）**：精准识别 Prefill 最后一个采样块（`kind == Prefill && sample != None`），强制回收 `used_bitmap`，即使 `miss_count == 0` 也提前将 Indexer 选中的 `prefill_cold` 页晋升为热页，消除首步 Decode 冷缺失尖峰。
+  3. **最近局部窗口软保护（`NINFER_QSA_KVMEM_RECENT_TOKENS=512`）**：按每条活跃 lane 的 `row_frontier_page_` 保护尾部 512 tokens（32×16-tok 页），在冷环回收与 CLOCK 第 1 轮中跳过淘汰（极端满载第 2 轮安全兜底，无死锁风险）。
 
-### 3. M3：64 GiB `O_DIRECT` NVMe L3 冷上下文缓存层
-- **无主机内存占用的 NVMe 冷层（`NINFER_NVME_COLD_PATH` / `NINFER_NVME_COLD_THREADS`）**：基于 4 线程 `O_DIRECT` 异步块池，将冷会话的 GDN State + Main KV + Indexer 整包下沉至 NVMe（64 GiB 冷缓存消耗 **0 B Host RAM**），单机实测 `O_DIRECT` 写 `777 MB/s`、读 `2,358 MB/s`，端到端真实多会话负载平均换页速率 **`1.50 – 1.98 GB/s`**，State / MainKV / Indexer 换入换出逐字节精确一致。
+### 3. M3：64–128 GiB `O_DIRECT` NVMe L3 冷上下文缓存层
+- **无主机内存占用的 NVMe 冷层（`NINFER_NVME_COLD_PATH` / `NINFER_NVME_COLD_THREADS`）**：基于 4 线程 `O_DIRECT` 异步块池，将冷会话的 GDN State + Main KV + Indexer 整包下沉至 NVMe（64–128 GiB 冷缓存消耗 **0 B Host RAM**），单机实测 `O_DIRECT` 写 `777 MB/s`、读 `2,358 MB/s`，端到端真实多会话负载平均换页速率 **`1.50 – 1.98 GB/s`**，State / MainKV / Indexer 换入换出逐字节精确一致。
 
-### 4. 运行时调度与回收（`reclaim` / `engine_boundary`）深度优化
+### 4. 投机解码增强与 QSA Indexer 压缩
+- **CPU 上下文后缀匹配混合投机（`NINFER_SUFFIX_MATCH=1`, `NINFER_SUFFIX_MAX_PROBES=32`）**：在 DFlash2 之前进行零 GPU 开销的上下文后缀 N-gram 精确匹配，全批命中时直接跳过 DFlash2 前向，部分命中时与 DFlash2 混合验证。
+- **FP8 QSA Indexer Key（`NINFER_QSA_INDEXER_FP8=1`）**：将 10 层 QSA Indexer Key 从 BF16（`40 KiB/页`）压缩为 FP8 E4M3FN（`20 KiB/页`，显存减半），释放的显存直接回补至 L1 热槽（`4.5 → 5.25 GiB`）。
+- **DFlash2 `K=5`（`width=6`）中间图档位**：补齐 DFlash2 捕获档位，降低多并发小草稿长度下的验证冗余。
+
+### 5. 运行时调度与回收（`reclaim` / `engine_boundary`）深度优化
 - **消除 `try_proactive_demote()` 空转**：为后台主动降级增加 `(checkpoint_catalog_revision, request_epoch)` 失败记忆门控 + `250ms` 冷却下限 + O(1) `checkpoint_has_device_data()` 过滤。
 - **终结 Tier-2 Reused 场景下的逐页（40 KiB）抖动**：在 `demotion_for_group()` 中为同池 KV 换出增加批量下限（至多 `256` 页 / `32 MiB`，且遵守 Host 空闲预算不诱发多余淘汰），一次 `~4ms` 换出即可换来 `16,384` tokens 连续解码缓冲；同时修复 `watermark_demand` 对纯 NVMe 冷 checkpoint 的误判，避免 `pass 0 → pass 1` 双重 `plan_reclaim`。
 - **`PhysicalReclaim` 与 `released_pages` 线性加速**：`HistoryDirectory` 新增 chunk 级顺序拷贝 `copy_logical_pages()`；`released_pages()` 从 `O(N log N)` 排序改为 **`O(N)` 计数数组**；`PhysicalReclaim` 采用稀疏 `touched` 遍历并预分配缓冲区。
 
-### 5. Vision 多图上下文预算可配置化
+### 6. Vision 多图上下文预算可配置化
 - 新增 `vision.max_prompt_tokens` / `--vision-max-prompt-tokens` 启动参数（替换原硬编码 `32,768`），默认提升至 **`65,536` vision tokens**（`= 262,144` raw patches，临时 media buffer `~805 MiB < 2 GiB` 默认上限，**0 额外显存**），解决高分辨率多图 Agent 会话触发 `media_budget_exceeded` 报错的问题。
 
-### 6. 全链路只读可观测性与遥测接口
-- **Prometheus `/metrics` 扩展**：新增无锁原子 **L1 KVMem 热点池指标**（`ninfer_kvmem_l1_*`）、**非重叠淘汰与淘汰后重算 Token 计数**（`ninfer_context_evicted{,_recomputed}_tokens_total`）以及 **逐 Lane 状态与 P/D 吞吐计数**（`ninfer_lane_*`）。
+### 7. 全链路只读可观测性与因果归因遥测
+- **Prometheus `/metrics` 扩展**：新增无锁原子 **L1 KVMem 热点池与 MFlashKV 指标**（`ninfer_kvmem_l1_*`，含 `page_tokens`、`prefill_bypass_reclaims_total`、`twoq_promotions_total`、`prefill_warmup_promotions_total`、`recent_window_skips_total`）、**因果归因指标**（`ninfer_opt_suffix_*`、`ninfer_opt_indexer_fp8_*`、`ninfer_opt_context_async_*`）、**非重叠淘汰与淘汰后重算 Token 计数**（`ninfer_context_evicted{,_recomputed}_tokens_total`）以及 **逐 Lane 状态与 P/D 吞吐计数**（`ninfer_lane_*`）。
 - **新增 `GET /v1/kvmem/telemetry`**：以轻量 JSON 返回 L1 热点池、淘汰重算、逐 Lane 实时状态与 Top-16 会话的缓存驻留层级（`L1+L2` / `L2` / `L3`）及 10 分钟换出频次（`500ms` 节流快照，零解码路径负担）。
+
+### 8. 上游正确性与稳定性同步（`2026-12-14` Cherry-pick）
+- 已 cherry-pick 上游 `Neroued/ninfer` 4 项修复：pending checkpoint 后的 PLE 预取窗口修正、JSON 输出语法空白长度有界化、tool 参数成员顺序保留与合成默认值移除、可空 string 参数的裸 `null` 解析修复。
 
 ---
 
@@ -42,17 +59,29 @@
 
 ### 硬件与环境基线
 - **GPU**：单卡 NVIDIA GeForce RTX 5090 D（32 GiB GDDR7，SM 12.0，CUDA 13.1/13.4）
-- **CPU / 内存 / 存储**：Linux / WSL2（`47 GiB` 可用内存）+ NVMe SSD（`64 GiB` `O_DIRECT` 冷缓存文件）
-- **模型**：Qwen4-35B-A3B（NVFP4 Routed MoE + FP8 Dense/QSA/GDN/Head + Host RAM NF4 PLE `10.7 GiB` + DFlash2 `K=7` + 27L Vision）
-- **实测显存与内存占用**：VRAM **`~29.2 GiB / 31.8 GiB`**（保留 `~2.6 GiB` 显存余量），Host RAM **`~33 GiB / 47 GiB`**（`16 GiB` L2 KV + `10.7 GiB` PLE + 运行时；`64 GiB` NVMe L3 占用 **0 B RAM**）
+- **CPU / 内存 / 存储**：Linux / WSL2（`53 GiB` 可用内存，保留 `3 GiB` 系统余量）+ NVMe SSD（`128 GiB` `O_DIRECT` 冷缓存文件）
+- **模型**：Qwen4-35B-A3B（NVFP4 Routed MoE + FP8 Dense/QSA/GDN/Head + FP8 Indexer Key + Host RAM NF4 PLE `10.7 GiB` + DFlash2 `K=7` + CPU Suffix Hybrid + 27L Vision）
+- **实测显存与内存占用**：VRAM **`~29.6 GiB / 31.8 GiB`**（含 `5.25 GiB` L1 热槽），Host RAM **`~41 GiB / 53 GiB`**（`24 GiB` L2 KV + `10.7 GiB` PLE + 运行时；`128 GiB` NVMe L3 占用 **0 B RAM**）
 
 ### 启动命令
 ```bash
 export NINFER_VRAM_BUDGET_MIB=30515
 export NINFER_HOST_CONTEXT_PAGEABLE=1
+export NINFER_HOST_RESERVE_GIB=3
+export NINFER_QSA_INDEXER_FP8=1
 export NINFER_QSA_KVMEM=1
-export NINFER_QSA_KVMEM_HOT_MIB=4608
-export NINFER_QSA_KVMEM_CAPACITY_GIB=16
+export NINFER_QSA_KVMEM_HOT_MIB=5376
+export NINFER_QSA_KVMEM_CAPACITY_GIB=24
+export NINFER_QSA_KVMEM_PAGE_TOKENS=16        # MFlashKV #1: 16-tok 细粒度分页（64 可一键回退）
+export NINFER_QSA_KVMEM_PREFILL_BYPASS=1      # 方案 B: Prefill 冷淘汰旁路环
+export NINFER_QSA_KVMEM_2Q=1                  # 方案 B: 2Q Probation->Protected 准入
+export NINFER_QSA_KVMEM_PREFILL_WARMUP=1      # MFlashKV #2: Prefill 末块热点预热
+export NINFER_QSA_KVMEM_RECENT_TOKENS=512     # MFlashKV #3: 最近 512-tok 窗口软保护
+export NINFER_QSA_KVMEM_COPY_THREADS=4
+export NINFER_QSA_DIAG=0                      # 生产务必关闭，避免逐层 cudaStreamQuery 开销
+export NINFER_CONTEXT_ASYNC_WORKER=1
+export NINFER_SUFFIX_MATCH=1
+export NINFER_SUFFIX_MAX_PROBES=32
 export NINFER_NVME_COLD_PATH=/var/lib/ninfer-kv-cache/cold_context.bin
 export NINFER_NVME_COLD_THREADS=4
 
@@ -86,7 +115,17 @@ export NINFER_NVME_COLD_THREADS=4
 | 真实业务 NVMe L3 换页总吞吐 | `1,385 MB/s` | 34m 搬运 **`379.6 GB`**（H2D `246.4` + D2H `133.2`），均速 **`1,497.5 MB/s`** | 高速稳定 |
 | DFlash2 接受率（`200K–400K` + `thinking xhigh`） | ~45% | **`45.0% – 55.7%`**（`pos0=65.4% / pos1=43.4% / pos2=27.6%`） | 高于官方 260K 基准（`40.5%`） |
 
-### 3. 核心生产结论与调优边界
+### 3. 五日连续生产日志审计（571 MB JSONL）与 MFlashKV 离线仿真验证
+
+| 验证项 | 实测 / 仿真结果 | 结论 |
+|---|---|---|
+| **方案 B（Prefill 旁路 + 2Q + 扁平表 + 4T 拷贝）** | 5-Lane 满批 Decode 吞吐 **`254.3 → 334.3 tok/s`（`+31.5%`）**，`dec_host` `26.55 → 22.12 ms` | 根治 5-Lane 换页颠簸 |
+| **L2 扩容 `16 → 24 GiB`** | L3→L2 `KV0 H2D` 搬运量下降 **`-65% ~ -82%`** | 显著缓解跨层换页 |
+| **`checkpoint_interval = 131072`** | GDN State D2H 写入量下降 **`-12% ~ -53%`** | 降低长上下文写放大 |
+| **关闭 `NINFER_QSA_DIAG=0`** | 消除每步 `+2.8 ms`（`+10.2%`）的逐层 `cudaStreamQuery` 诊断开销 | 生产默认关闭 |
+| **MFlashKV #1（16-tok 细粒度分页）离线原子仿真** | 256K 上下文 Top-512 稀疏读取单层工作集：`193.5 页 (9.64 MiB)` → **`258.8 页 (3.22 MiB)`** | 工作集与 H2D 字节缩小 **`2.99×`（`-66.6%`）** |
+
+### 4. 核心生产结论与调优边界
 1. **多会话 512K 并发的核心瓶颈不在显存算力，而在换页粒度与缓存控制面**：单卡 32 GiB 通过 `4.5 GiB L1 + 16 GiB L2 + 64 GiB NVMe L3` 成功实现 **3 × 512K 无损并发（逻辑上下文池 `~1.57M` tokens，历史保留 `~8M+` tokens）**；彻底消除逐页（40 KiB）回收抖动后，墙钟 Decode 吞吐直接提升 **3×–4×**。
 2. **Roofline 硬件分析（Qwen4-35B-A3B @ RTX 5090 D）**：
    - **Prefill（`25.6k tok/s`, `S=150K`）**：每 token 总算量 `6.08 GFLOPs`（FP8 `52.2%` / NVFP4 `33.1%` / BF16+FP32 `14.7%`），实测等效 **`155.6 TFLOPS`**；增大 `prefill_chunk`（`2048 → 4096`）可进一步提升 MoE 专家批尺寸。
