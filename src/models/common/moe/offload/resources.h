@@ -108,11 +108,12 @@ public:
     [[nodiscard]] ExpertCacheUsage cache_usage() const;
     [[nodiscard]] const Plan& plan() const;
 
-private:
-    friend class LayerGraphExecutable;
     void begin_call();
     void end_call() noexcept;
     void fail_call() noexcept;
+
+private:
+    friend class LayerGraphExecutable;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

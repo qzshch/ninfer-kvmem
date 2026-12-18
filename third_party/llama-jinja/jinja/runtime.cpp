@@ -1033,7 +1033,13 @@ value member_expression::execute_impl(context& ctx) {
             int64_t index = property->as_int();
             if (is_val<value_range>(object)) {
                 const auto* range       = cast_val<value_range>(object);
+#if defined(_MSC_VER)
+                // MSVC has no __int128; range counts never approach INT64_MAX in this product.
+                const int64_t position =
+                    index < 0 ? static_cast<int64_t>(range->count) + index : index;
+#else
                 const __int128 position = index < 0 ? __int128(range->count) + index : index;
+#endif
                 if (position >= 0 && position < range->count)
                     val = range->item(static_cast<uint64_t>(position));
             } else if (is_val<value_array>(object)) {

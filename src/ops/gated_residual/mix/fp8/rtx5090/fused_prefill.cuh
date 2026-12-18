@@ -1,4 +1,5 @@
 #pragma once
+#include "ops/common/cuda/tma_descriptor_block.cuh"
 #include "ops/gated_residual/kernel/combine.cuh"
 #include "ops/gated_residual/mix/fp8/rtx5090/dispatch.h"
 #include "ops/common/cuda/reduce.cuh"
@@ -293,6 +294,12 @@ void launch_cluster_down(Fp8A8Operands a, EncodeDownOutput output, cudaStream_t 
     static_assert(Groups <= 8 && (Groups & (Groups - 1)) == 0);
     const Fp8TmaDescriptors maps{fp8_tma_map(a.x, a.tokens, a.k, S::kBlockTokens, S::kBlockK),
                                  fp8_tma_map(a.codes, a.rows, a.k, S::kBlockRows, S::kBlockK)};
+#ifdef _WIN32
+    // MSVC cannot pass the alignas(128) descriptor block by value; hand the kernel a
+    // device-side copy, matching NINFER_FP8_TMA_DESCRIPTOR_PARAM.
+    Fp8TmaDescriptorBlock descriptor_block(stream);
+    ninfer_tma_store_descriptor(descriptor_block.device, &maps, sizeof(maps), stream);
+#endif
     cudaLaunchAttribute attr{};
     attr.id             = cudaLaunchAttributeClusterDimension;
     attr.val.clusterDim = {Groups, 1, 1};
@@ -307,9 +314,17 @@ void launch_cluster_down(Fp8A8Operands a, EncodeDownOutput output, cudaStream_t 
             cfg.stream           = stream;
             cfg.attrs            = &attr;
             cfg.numAttrs         = 1;
+            // The CUDA frontend rejects preprocessor directives inside CUDA_CHECK's macro
+            // argument list, so the two platforms get separate launch statements.
+#ifdef _WIN32
+            CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, descriptor_block.device, a, output,
+                                          EncodeDown{}, Fp8IdentityRows{}, offset, count,
+                                          Fp8TmaSplitKPlan{}, static_cast<float*>(nullptr)));
+#else
             CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, maps, a, output, EncodeDown{},
                                           Fp8IdentityRows{}, offset, count, Fp8TmaSplitKPlan{},
                                           static_cast<float*>(nullptr)));
+#endif
         };
         if (count % S::kBlockTokens == 0)
             submit.template operator()<true>();

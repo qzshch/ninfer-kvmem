@@ -8,9 +8,17 @@ function(ninfer_internal_includes target)
 endfunction()
 
 function(ninfer_cuda_library target)
-  set_target_properties(${target} PROPERTIES
-    CUDA_SEPARABLE_COMPILATION ON
-    CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+  if(WIN32 AND CUDAToolkit_VERSION VERSION_LESS "13.0")
+    # CUDA 12.9 nvlink on Windows mis-accumulates shared memory across RDC static archives;
+    # ninfer has zero cross-TU __device__ calls, so non-RDC is both cleaner and faster.
+    set_target_properties(${target} PROPERTIES
+      CUDA_SEPARABLE_COMPILATION OFF
+      CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
+  else()
+    set_target_properties(${target} PROPERTIES
+      CUDA_SEPARABLE_COMPILATION ON
+      CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+  endif()
   target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 endfunction()
 

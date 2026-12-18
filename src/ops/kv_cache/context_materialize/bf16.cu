@@ -1,3 +1,4 @@
+#include "ops/common/cuda/tma_descriptor_block.cuh"
 #include "ops/kv_cache/context_materialize/dispatch.h"
 #include "ops/kv_cache/context_materialize/epilogue.cuh"
 #include "ops/linear/kernels/bf16/bf16_a16_tma_mma.cuh"
@@ -197,11 +198,20 @@ struct alignas(128) Descriptors {
     Bf16TmaDescriptors layer[kLayers];
 };
 
+#ifdef _WIN32
+// MSVC cannot pass an alignas(128) struct by value as a kernel parameter (C2719). Keep the
+// descriptor block in a device buffer and hand the kernel a pointer. POSIX keeps the
+// by-value __grid_constant__ spelling.
+#define NINFER_CONTEXT_BF16_DESCRIPTOR_PARAM const Descriptors* __restrict__
+#else
+#define NINFER_CONTEXT_BF16_DESCRIPTOR_PARAM const __grid_constant__ Descriptors
+#endif
+
 template <class S>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void tma_projection_kernel(
-    const __grid_constant__ Descriptors descriptors, const __grid_constant__ DeviceLayers layers,
-    const int* positions, const int* counts, const int* token_to_seq, float* scratch, int width,
-    int batch, int min_count, int prefix) {
+    NINFER_CONTEXT_BF16_DESCRIPTOR_PARAM descriptors,
+    const __grid_constant__ DeviceLayers layers, const int* positions, const int* counts,
+    const int* token_to_seq, float* scratch, int width, int batch, int min_count, int prefix) {
     int r, t;
     bf16_mma_tile_coordinates<S>(blockIdx.x, 1024 / S::kBlockRows,
                                  (prefix * batch + S::kBlockTokens - 1) / S::kBlockTokens, r, t);
@@ -229,8 +239,13 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void tma_projectio
                       mapped_columns,
                       mapped_requests,
                       t * S::kBlockTokens};
-    bf16_a16_tma_mma_body<S, false>(descriptors.layer[blockIdx.z], LinearBf16Output{nullptr, 1024},
-                                    ep, 1024, 4096, 0, prefix * batch);
+    bf16_a16_tma_mma_body<S, false>(
+#ifdef _WIN32
+        descriptors->layer[blockIdx.z],
+#else
+        descriptors.layer[blockIdx.z],
+#endif
+        LinearBf16Output{nullptr, 1024}, ep, 1024, 4096, 0, prefix * batch);
 }
 
 // All five layers share phases; no BF16 K projection intermediate is introduced.
@@ -303,10 +318,21 @@ void launch(const Tensor& x, const Tensor& positions, const Tensor& counts,
                      columns});
             constexpr int bytes = bf16_tma_scratch_bytes<S, Epilogue> + S::kBarrierBytes;
             common::prepare_shared<bytes, tma_projection_kernel<S>, true>();
+#ifdef _WIN32
+            NinferTmaBlock block(sizeof(Descriptors), stream);
+            auto* device_descriptors = block.as<Descriptors>();
+            ninfer_tma_store_descriptor(device_descriptors, &descriptors, sizeof(descriptors), stream);
+#endif
             tma_projection_kernel<S><<<grid, S::kThreads, bytes, stream>>>(
-                descriptors, device, static_cast<const int*>(positions.data),
+#ifdef _WIN32
+                device_descriptors,
+#else
+                descriptors,
+#endif
+                device, static_cast<const int*>(positions.data),
                 static_cast<const int*>(counts.data), seq_ptr, static_cast<float*>(scratch.data),
                 x.ne[1], x.ne[2], envelope.min_count, envelope.max_count);
+            CUDA_CHECK(cudaGetLastError());
         } else {
             using C = Bf16ScheduleInstance<
                 Bf16A16MmaSchedule<S::kBlockRows, S::kBlockTokens, S::kBlockK, S::kWarpRows,

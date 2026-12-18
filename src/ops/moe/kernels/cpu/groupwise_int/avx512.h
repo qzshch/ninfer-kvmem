@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/common/cpu/avx512.h"
+#include "ops/common/cpu/half.h"
 #include "ops/moe/kernels/cpu/groupwise_int/work.h"
 
 namespace ninfer::ops::detail::moe_cpu::groupwise_int {
@@ -9,7 +10,14 @@ struct Avx512 : common::cpu::avx512::F32 {
     static constexpr bool bf16_gate   = false;
     static constexpr auto first_chunk = FirstChunkPreparation::Caller;
 
+#ifdef _MSC_VER
+    // MSVC has no _cvtsh_ss (F16C); the arithmetic decode is exact.
+    static Float scale(std::uint16_t bits) noexcept {
+        return _mm512_set1_ps(common::cpu::half_bits_to_float(bits));
+    }
+#else
     static Float scale(std::uint16_t bits) noexcept { return _mm512_set1_ps(_cvtsh_ss(bits)); }
+#endif
 
     template <int Bits>
     static Float decode(const std::uint8_t* code, const std::uint8_t* high) noexcept {

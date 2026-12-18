@@ -305,7 +305,7 @@ void launch_small(const Tensor& x, const CudaSwiGLUExperts& experts, const Exper
     const auto* alpha = static_cast<const float*>(routes.coefficients.data);
     const auto* mask  = static_cast<const int*>(subset.mask.data);
     if (!shared_prepared) {
-        small::group_routes<<<1, E, 0, stream>>>(ids, tokens, s.small);
+        small::group_routes<<<1, E, 0, stream>>>(ids, tokens, s.small_groups);
         CUDA_CHECK(cudaGetLastError());
         if (shared) launch_shared_gate(x, *shared, s, execution);
     }
@@ -316,21 +316,28 @@ void launch_small(const Tensor& x, const CudaSwiGLUExperts& experts, const Exper
         const float dn = Packed ? experts.activation_calibration.down.scalar_divisor() : 0;
         const int blocks =
             std::min(tokens * K * (I / gate_rows), execution.multiprocessor_count() * 6);
-        CUDA_CHECK(pdl::launch_dependent({blocks, 256, 0, stream}, small::vector_gate<Packed>,
+        CUDA_CHECK(pdl::launch_dependent({dim3(blocks), dim3(256), 0, stream},
+                                         small::vector_gate<Packed>,
                                          static_cast<const __nv_bfloat16*>(x.data),
-                                         experts.bank.gate_up, s.small, subset.kind, mask,
+                                         experts.bank.gate_up, s.small_groups, subset.kind, mask,
                                          s.decode_product, s.small_input, s.small_product, gu, dn));
         with_output(
             dst, mode,
             [&](auto out) {
                 const auto down = [&](auto dense) {
                     using Shared = decltype(dense);
+                    // Stripes is a constexpr local of the outer generic lambda, which MSVC
+                    // refuses to capture in this inner lambda (C3495); inline its value.
                     constexpr int threads =
-                        (8 + 2 * !std::is_same_v<Shared, decode::NoShared>)*32 * Stripes;
+                        (8 + 2 * !std::is_same_v<Shared, decode::NoShared>)*32 * (Packed ? 2 : 1);
+                    // down_rows = (Packed ? 8 : 4) * Stripes. MSVC refuses to capture the
+                    // constexpr locals of the outer generic lambda (C3495); inline the values.
                     CUDA_CHECK(pdl::launch_dependent(
-                        {H / down_rows, threads, 0, stream},
-                        small::vector_down<Packed, down_rows, Stripes, decltype(out), Shared>,
-                        s.decode_product, s.small_product, experts.bank.down, s.small, alpha,
+                        {H / (Packed ? 16 : 4), threads, 0, stream},
+                        small::vector_down<Packed, Packed ? 16 : 4, Packed ? 2 : 1, decltype(out),
+                                           Shared>,
+                        s.decode_product, s.small_product, experts.bank.down, s.small_groups,
+                        alpha,
                         subset.kind, mask, tokens, dn, out, dense));
                 };
                 if (shared)
@@ -369,10 +376,12 @@ bool launch_decode_control_shared(const Tensor& x, const MoeWeights& weights,
         packed ? weights.routed.activation_calibration.gate_up.scalar_divisor() : 1.F);
     CUDA_CHECK(cudaGetLastError());
     const auto select = tokens == kDecode ? decode_select<false> : decode_select<true>;
+    // Unsigned avoids the int-to-unsigned narrowing rejection (C2397) in the brace list.
+    const unsigned select_threads = tokens == kDecode ? 32U : static_cast<unsigned>(E);
     CUDA_CHECK(pdl::launch_dependent(
-        {1, tokens == kDecode ? 32 : E, 0, stream}, select, router.scores,
+        {1, select_threads, 0, stream}, select, router.scores,
         static_cast<int*>(routes.ids.data), static_cast<float*>(routes.coefficients.data),
-        static_cast<float*>(coefficient.data), validity, tokens, storage.small));
+        static_cast<float*>(coefficient.data), validity, tokens, storage.small_groups));
     return true;
 }
 

@@ -23,14 +23,17 @@ fi::ChatProtocol chat_protocol(const Json& config) {
 
     const Json::json_pointer close("/response_template/fields/reasoning_content/close");
     const auto added = config.find("added_tokens_decoder");
-    if (!config.contains(close) || config.at(close) != fi::kThinkClose || added == config.end() ||
-        !added->is_object())
+    // MSVC reports `json != std::string_view` as ambiguous (C2666) between the
+    // member operator!= and the C++20-rewritten !(y == x); compare against std::string.
+    if (!config.contains(close) || config.at(close) != std::string(fi::kThinkClose) ||
+        added == config.end() || !added->is_object())
         return fi::ChatProtocol::Legacy;
 
     const bool qwen4_markers =
         std::all_of(kQwen4VisibleTokens.begin(), kQwen4VisibleTokens.end(), [&](auto marker) {
             return std::any_of(added->begin(), added->end(), [&](const Json& token) {
-                return token.contains("content") && token.at("content") == marker &&
+                // Same C2666 as above: materialize the std::string_view marker.
+                return token.contains("content") && token.at("content") == std::string(marker) &&
                        token.contains("special") && token.at("special") == true;
             });
         });

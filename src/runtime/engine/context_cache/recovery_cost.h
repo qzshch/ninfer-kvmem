@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/compat/uint128.h"
 #include "runtime/contract/recovery.h"
 #include "runtime/engine/context_cache/context_cost.h"
 
@@ -28,7 +29,7 @@ inline std::uint64_t recovery_cost_increase(std::uint64_t before, std::uint64_t 
 // Keep the finite sum and unpriced terms separate so component replacement never
 // subtracts a saturated sentinel or loses a finite remainder.
 struct RecoveryCostSum {
-    unsigned __int128 finite = 0;
+    UInt128 finite = 0;
     std::size_t unpriced     = 0;
 
     void add(std::uint64_t value) {
@@ -870,19 +871,17 @@ private:
 
     std::uint64_t floor_q32(std::uint64_t coeff, std::uint64_t units) const noexcept {
         if (!coeff || !units) return 0;
-        const unsigned __int128 product = static_cast<unsigned __int128>(coeff) * units;
-        const unsigned __int128 max_scaled =
-            static_cast<unsigned __int128>(std::numeric_limits<std::uint64_t>::max()) << 32U;
+        const UInt128 product    = UInt128(coeff) * units;
+        const UInt128 max_scaled = UInt128(std::numeric_limits<std::uint64_t>::max()) << 32U;
         if (product >= max_scaled) return std::numeric_limits<std::uint64_t>::max();
         return static_cast<std::uint64_t>(product >> 32U);
     }
 
     std::uint64_t min_prefill_saving(std::uint32_t f1, std::uint32_t f2) const noexcept {
         if (f2 <= f1) return 0;
-        const std::uint64_t dt        = static_cast<std::uint64_t>(f2 - f1);
-        const unsigned __int128 dp128 = static_cast<unsigned __int128>(dt) * f1 +
-                                        static_cast<unsigned __int128>(dt) * (dt + 1U) / 2U;
-        const std::uint64_t dp = dp128 > std::numeric_limits<std::uint64_t>::max()
+        const std::uint64_t dt = static_cast<std::uint64_t>(f2 - f1);
+        const UInt128 dp128    = UInt128(dt) * f1 + UInt128(dt) * (dt + 1U) / 2U;
+        const std::uint64_t dp  = dp128 > UInt128(std::numeric_limits<std::uint64_t>::max())
                                      ? std::numeric_limits<std::uint64_t>::max()
                                      : static_cast<std::uint64_t>(dp128);
         return add_recovery_cost(floor_q32(costs_.prefill.token_ns_q32, dt),

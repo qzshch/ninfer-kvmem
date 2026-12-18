@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/common/cuda/tma_descriptor_block.cuh"
 #include "ops/linear/kernels/bf16/bf16_a16_tma_mma.cuh"
 
 namespace ninfer::ops::detail {
@@ -26,12 +27,14 @@ template <class Schedule, bool FullTokens, class Output, class Epilogue,
           class WeightAccess = Bf16ContiguousTmaWeightAccess>
 __global__ __launch_bounds__(
     Schedule::kThreads,
-    Schedule::kMinBlocksPerSm) void bf16_a16_tma_register_b_kernel(const __grid_constant__
-                                                                       Bf16TmaDescriptors
-                                                                           descriptors,
-                                                                   Output output, Epilogue epilogue,
-                                                                   int rows, int input_rows,
-                                                                   int token_offset, int count) {
+    Schedule::kMinBlocksPerSm) void bf16_a16_tma_register_b_kernel(
+    NINFER_BF16_TMA_DESCRIPTOR_PARAM descriptors, Output output, Epilogue epilogue, int rows,
+    int input_rows, int token_offset, int count) {
+#ifdef _WIN32
+    const Bf16TmaDescriptors& map_block = *descriptors;
+#else
+    const Bf16TmaDescriptors& map_block = descriptors;
+#endif
     constexpr int BR = Schedule::kBlockRows, BT = Schedule::kBlockTokens;
     constexpr int BK = Schedule::kBlockK, MT = Schedule::kMmaRows, NT = Schedule::kMmaTokens;
     constexpr int KS  = BK / 16;
@@ -69,12 +72,12 @@ __global__ __launch_bounds__(
     const auto load_a = [&](int kt) {
         const int slot = kt % 2;
         common::cta_mbarrier_arrive_expect_tx(a_ready + slot, BR * BK * 2);
-        WeightAccess::template load<Schedule>(a + slot * BR * BK, &descriptors.weight,
+        WeightAccess::template load<Schedule>(a + slot * BR * BK, &map_block.weight,
                                               kt * (BK / 64), row_begin, a_ready + slot);
     };
     const auto load_b = [&](int kt) {
         common::cta_mbarrier_arrive_expect_tx(b_ready, BT * BK * 2);
-        bf16_tma_load<Schedule>(b, &descriptors.activation, kt * (BK / 64), token_begin, b_ready);
+        bf16_tma_load<Schedule>(b, &map_block.activation, kt * (BK / 64), token_begin, b_ready);
     };
     if (threadIdx.x == 0) {
         load_a(0);
@@ -143,6 +146,12 @@ template <class Schedule, class Output, class Epilogue,
 void launch_bf16_a16_tma_register_b(const Bf16A16Operands& p, Output output, Epilogue epilogue,
                                     cudaStream_t stream) {
     const auto descriptors = make_bf16_tma_descriptors<Schedule, WeightAccess>(p);
+#ifdef _WIN32
+    // MSVC cannot pass the alignas(128) descriptor block by value; hand the kernel a
+    // device-side copy, matching NINFER_BF16_TMA_DESCRIPTOR_PARAM.
+    Bf16TmaDescriptorBlock descriptor_block(stream);
+    ninfer_tma_store_descriptor(descriptor_block.device, &descriptors, sizeof(descriptors), stream);
+#endif
     common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const auto blocks =
             static_cast<std::int64_t>(bf16_predicated_rows<Schedule>
@@ -157,8 +166,13 @@ void launch_bf16_a16_tma_register_b(const Bf16A16Operands& p, Output output, Epi
             constexpr int bytes =
                 bf16_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes;
             common::prepare_shared<bytes, kernel, true>();
+#ifdef _WIN32
+            kernel<<<static_cast<unsigned>(blocks), Schedule::kThreads, bytes, stream>>>(
+                descriptor_block.device, output, epilogue, p.rows, p.k, offset, count);
+#else
             kernel<<<static_cast<unsigned>(blocks), Schedule::kThreads, bytes, stream>>>(
                 descriptors, output, epilogue, p.rows, p.k, offset, count);
+#endif
             CUDA_CHECK(cudaGetLastError());
         };
         if (count % Schedule::kBlockTokens == 0)

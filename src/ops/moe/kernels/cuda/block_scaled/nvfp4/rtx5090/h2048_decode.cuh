@@ -146,7 +146,8 @@ void launch_down(const __nv_bfloat16* product, const ExpertMatrixDeviceView& ban
     const int sms             = execution.multiprocessor_count();
     // Routed-only decode folds four leftover CTAs into the aligned grid.
     const int grid = has_shared || blocks < sms ? blocks : (blocks / sms) * sms;
-    CUDA_CHECK(pdl::launch_dependent({grid, (K + has_shared) * 32, 0, execution.stream()},
+    CUDA_CHECK(pdl::launch_dependent({dim3(grid), dim3((K + has_shared) * 32), 0,
+                                      execution.stream()},
                                      vector_down<rows, Output, Shared>, product, bank, ids,
                                      coefficients, subset, mask, output, shared));
 }

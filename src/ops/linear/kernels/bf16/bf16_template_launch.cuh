@@ -115,9 +115,10 @@ void launch_bf16_a16_sliced_k_mma(const Bf16A16Operands& p, Output output, Epilo
     if ((!bf16_predicated_rows<Schedule> && p.rows % Schedule::kBlockRows) ||
         p.k % (bf16_predicated_k<Schedule> ? 8 : Schedule::kBlockK))
         throw std::invalid_argument("BF16 sliced-K requires compatible row/K tiles");
-    constexpr auto kernel = bf16_a16_sliced_k_mma_kernel<Schedule, Output, Epilogue>;
-    const int bytes =
-        common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel, true>();
+    const int bytes = common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>,
+                                             bf16_a16_sliced_k_mma_kernel<Schedule, Output,
+                                                                          Epilogue>,
+                                             true>();
     common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const int row_tiles   = bf16_predicated_rows<Schedule>
                                     ? common::div_up(p.rows, Schedule::kBlockRows)
@@ -130,8 +131,11 @@ void launch_bf16_a16_sliced_k_mma(const Bf16A16Operands& p, Output output, Epilo
                 throw std::invalid_argument("BF16 sliced-K grid exceeds CUDA grid.x capacity");
             grid = dim3(static_cast<unsigned>(blocks));
         }
-        kernel<<<grid, Schedule::kThreads, bytes, stream>>>(p.x, p.weight, output, epilogue, p.rows,
-                                                            p.k, p.tokens, offset, count);
+        // MSVC's CUDA frontend rejects a __global__ launch through a captured function-pointer
+        // variable (C2326); launch the template-id directly instead.
+        bf16_a16_sliced_k_mma_kernel<Schedule, Output, Epilogue>
+            <<<grid, Schedule::kThreads, bytes, stream>>>(p.x, p.weight, output, epilogue,
+                                                          p.rows, p.k, p.tokens, offset, count);
         CUDA_CHECK(cudaGetLastError());
     });
 }

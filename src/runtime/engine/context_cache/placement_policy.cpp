@@ -1,12 +1,14 @@
 #include "runtime/engine/context_cache/placement_policy.h"
 
+#include "core/compat/uint128.h"
+
 #include <algorithm>
 #include <stdexcept>
 
 namespace ninfer::runtime {
 namespace {
 
-using WideTokens = unsigned __int128;
+using WideTokens = UInt128;
 
 struct Choice {
     std::size_t candidate;

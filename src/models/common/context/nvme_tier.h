@@ -110,7 +110,11 @@ private:
     std::string path_;
     std::size_t capacity_bytes_ = 0;
     std::size_t file_bytes_     = 0;
+#ifdef _WIN32
+    void* handle_               = nullptr;
+#else
     int fd_                     = -1;
+#endif
     bool direct_io_             = false;
 
     std::mutex rmw_mutex_; // Only used if a non-4K-aligned offset ever occurs in O_DIRECT mode.

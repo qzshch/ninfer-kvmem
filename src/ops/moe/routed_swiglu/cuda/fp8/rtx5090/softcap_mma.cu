@@ -2,6 +2,7 @@
 
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/pipeline.cuh"
+#include "ops/common/cuda/tma_descriptor_block.cuh"
 #include "ops/common/host/launch.h"
 #include "ops/common/quant/fp8.cuh"
 #include "ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh"
@@ -9,9 +10,18 @@
 namespace ninfer::ops::detail::moe_routed::mxfp8_softcap {
 namespace {
 
-struct Maps {
+struct alignas(128) Maps {
     CUtensorMap weights, input, scales;
 };
+
+#ifdef _WIN32
+// MSVC cannot pass an alignas(128) struct by value as a kernel parameter (C2719). Keep the
+// descriptor block in a device buffer and hand the kernel a pointer; the TMA unit reads the
+// tensor map from that address. POSIX keeps the by-value __grid_constant__ spelling.
+#define NINFER_SOFTCAP_TMA_MAP_PARAM const Maps* __restrict__
+#else
+#define NINFER_SOFTCAP_TMA_MAP_PARAM const __grid_constant__ Maps
+#endif
 
 template <bool Gate, bool A8, int Columns, int Features, int RowWarps, int TokenWarps,
           bool Bulk = false, bool Prefetch = false, bool StageInputScales = false,
@@ -431,7 +441,7 @@ emit_transposed(const float (&acc)[S::mmas_tokens][S::branches][S::mmas_rows][4]
 }
 
 template <class S, bool Tma, int Threads = S::template threads<Tma>>
-__global__ __launch_bounds__(Threads, 1) void grouped(const __grid_constant__ Maps maps,
+__global__ __launch_bounds__(Threads, 1) void grouped(NINFER_SOFTCAP_TMA_MAP_PARAM maps,
                                                       ExpertMatrixDeviceView bank,
                                                       const __nv_bfloat16* x,
                                                       const float* coefficients,
@@ -482,7 +492,13 @@ __global__ __launch_bounds__(Threads, 1) void grouped(const __grid_constant__ Ma
         // Only the issuing lane observes the stage barriers on the TMA-only path.
         if (!async_lanes && threadIdx.x != 0) return;
         const int weight_row = Tma ? weight.physical * (bank.code_stride / S::k) : 0;
-        produce<S, Tma>(tile, maps, weight, weight_row, row_begin, input_begin, columns, x,
+        produce<S, Tma>(tile,
+#ifdef _WIN32
+                        *maps,
+#else
+                        maps,
+#endif
+                        weight, weight_row, row_begin, input_begin, columns, x,
                         S::gate ? storage.input : storage.product, tma_input, async_lanes);
         return;
     }
@@ -560,7 +576,7 @@ __device__ __forceinline__ void produce_down(Shared<S>& tile, const Maps& maps, 
 
 template <class S, int Threads = S::template threads<true>>
 __global__ __launch_bounds__(Threads, 1) void persistent_down(
-    const __grid_constant__ Maps maps, ExpertMatrixDeviceView bank, const float* coefficients,
+    NINFER_SOFTCAP_TMA_MAP_PARAM maps, ExpertMatrixDeviceView bank, const float* coefficients,
     const __grid_constant__ Storage storage) {
     static_assert(!S::gate && S::a8 && S::bulk && S::swapped && !S::redistribute_registers);
     constexpr int row_tiles = S::rows / S::features;
@@ -594,7 +610,13 @@ __global__ __launch_bounds__(Threads, 1) void persistent_down(
         const int columns = min(S::columns, count - first);
         if (!threadIdx.x) {
             const auto w = resolve(bank, expert);
-            produce_down<S>(tile, maps, w, w.physical * (bank.code_stride / S::k), row, packed, i);
+            produce_down<S>(tile,
+#ifdef _WIN32
+                            *maps,
+#else
+                            maps,
+#endif
+                            w, w.physical * (bank.code_stride / S::k), row, packed, i);
         } else {
             const int first_col = warp / S::row_warps * S::warp_columns;
             float acc[S::mmas_tokens][S::branches][S::mmas_rows][4]{};
@@ -663,20 +685,46 @@ void launch_stage(const ExpertMatrixDeviceView& bank, const __nv_bfloat16* x,
             const int shared = common::prepare_shared<sizeof(Shared<S>), persistent_down<S>, true>();
             const int tasks = jobs * (S::rows / S::features);
             const int blocks = std::min(common::div_up(tasks, 2), 2 * execution.multiprocessor_count());
+#ifdef _WIN32
+            // Pool-backed staging outside captures; resident arena slots inside child graph
+            // captures. The non-TMA fallback never dereferences the maps parameter, so it
+            // passes null.
+            NinferTmaBlock block(sizeof(maps), stream);
+            auto* device_maps = block.as<Maps>();
+            ninfer_tma_store_descriptor(device_maps, &maps, sizeof(maps), stream);
+            persistent_down<S><<<blocks, S::template threads<true>, shared, stream>>>(
+                device_maps, bank, coefficients, storage);
+#else
             persistent_down<S><<<blocks, S::template threads<true>, shared, stream>>>(
                 maps, bank, coefficients, storage);
+#endif
         } else {
             const int shared = common::prepare_shared<sizeof(Shared<S>), grouped<S, true>, true>();
+#ifdef _WIN32
+            NinferTmaBlock block(sizeof(maps), stream);
+            auto* device_maps = block.as<Maps>();
+            ninfer_tma_store_descriptor(device_maps, &maps, sizeof(maps), stream);
+            grouped<S, true>
+                <<<jobs*(S::rows / S::features), S::template threads<true>, shared, stream>>>(
+                    device_maps, bank, x, coefficients, activation, tokens, storage);
+#else
             grouped<S, true>
                 <<<jobs*(S::rows / S::features), S::template threads<true>, shared, stream>>>(
                     maps, bank, x, coefficients, activation, tokens, storage);
+#endif
         }
     } else {
         const int shared =
             common::prepare_shared<sizeof(Shared<Indexed>), grouped<Indexed, false>, true>();
         grouped<Indexed, false>
             <<<jobs*(Indexed::rows / Indexed::features), Indexed::template threads<false>, shared,
-               stream>>>({}, bank, x, coefficients, activation, tokens, storage);
+               stream>>>(
+#ifdef _WIN32
+                nullptr,
+#else
+                {},
+#endif
+                bank, x, coefficients, activation, tokens, storage);
     }
     CUDA_CHECK(cudaGetLastError());
 }

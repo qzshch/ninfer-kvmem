@@ -1,5 +1,7 @@
 #include "runtime/engine/context_capacity.h"
 
+#include "core/compat/uint128.h"
+
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -86,7 +88,7 @@ std::uint64_t token_capacity(const ContextCapacityReference& reference,
     const auto groups =
         largest(0, usable / payload, [&](std::size_t count) { return packed(count) <= usable; });
     const auto used             = packed(groups);
-    using Wide                  = unsigned __int128;
+    using Wide                  = UInt128;
     const Wide tokens_per_group = Wide(reference.tokens_per_request) * reference.request_count;
     Wide tokens                 = groups * tokens_per_group;
     if (usable > used) {

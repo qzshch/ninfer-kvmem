@@ -1,5 +1,6 @@
 #include "core/device.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -108,6 +109,7 @@ DeviceContext::DeviceContext(int device_id) : device_(Device::cuda(device_id)) {
 
     stream_          = compute;
     transfer_stream_ = load;
+    capture_arena_reserve();
 }
 
 DeviceContext::~DeviceContext() {
@@ -384,6 +386,68 @@ void CudaCompletionEvent::synchronize() const {
     if (status != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaEventSynchronize failed", status));
     }
+}
+
+namespace {
+
+thread_local CaptureScratch capture_scratch_policy = CaptureScratch::Pool;
+std::atomic<std::size_t> capture_arena_cursor{0};
+
+// One resident staging region per process. Graph capture on a device-bound thread allocates
+// it before the capture begins; a second GPU would need one region per device. Slots are never
+// rewound, so every captured launch keeps a distinct address even when separate graph
+// executables replay concurrently. The size covers one descriptor block per captured launch of
+// every lane, batch shape, slot, and context-bucket variant built during startup.
+constexpr std::size_t kCaptureArenaBytes = 16U << 20;
+constexpr std::size_t kCaptureArenaAlign = 128;
+
+[[nodiscard]] void* capture_arena_base() noexcept {
+    static void* base = [] {
+        void* storage = nullptr;
+        if (cudaMalloc(&storage, kCaptureArenaBytes) != cudaSuccess) {
+            (void)cudaGetLastError(); // No resident region: staging stays on the stream-ordered pool.
+            return static_cast<void*>(nullptr);
+        }
+        return storage;
+    }();
+    return base;
+}
+
+} // namespace
+
+CaptureScratch capture_scratch() noexcept { return capture_scratch_policy; }
+
+CaptureScratchScope::CaptureScratchScope(CaptureScratch scratch) noexcept
+    : previous_(std::exchange(capture_scratch_policy, scratch)) {
+    if (scratch == CaptureScratch::Arena) (void)capture_arena_base();
+}
+
+CaptureScratchScope::~CaptureScratchScope() noexcept { capture_scratch_policy = previous_; }
+
+void capture_arena_reserve() noexcept { (void)capture_arena_base(); }
+
+void* capture_arena_allocate(std::size_t bytes) noexcept {
+    auto* base = static_cast<std::byte*>(capture_arena_base());
+    if (base == nullptr) return nullptr;
+    const std::size_t aligned =
+        (bytes + kCaptureArenaAlign - 1) / kCaptureArenaAlign * kCaptureArenaAlign;
+    const std::size_t offset = capture_arena_cursor.fetch_add(aligned, std::memory_order_relaxed);
+    if (offset + aligned > kCaptureArenaBytes) {
+        // Pool staging inside a child graph capture makes cudaGraphAddChildGraphNode fail, so an
+        // undersized region is a configuration fault worth one line on the console.
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr,
+                         "ninfer: capture staging arena exhausted at %zu of %zu bytes, later "
+                         "staging falls back to the stream-ordered pool\n",
+                         offset, kCaptureArenaBytes);
+        return nullptr;
+    }
+    return base + offset;
+}
+
+std::size_t capture_arena_used() noexcept {
+    return capture_arena_cursor.load(std::memory_order_relaxed);
 }
 
 } // namespace ninfer

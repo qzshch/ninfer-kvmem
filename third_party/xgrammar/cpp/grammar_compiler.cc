@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <optional>
 #include <semaphore>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -1762,6 +1763,11 @@ CompiledGrammar GrammarCompiler::Impl::Compute(const UnionKey& key) {
           return this->no_cache_compiler_.CompileBuiltinJSONGrammar();
         } else {
           XGRAMMAR_UNREACHABLE();
+#if defined(_MSC_VER)
+          // XGRAMMAR_UNREACHABLE() is empty off GCC; MSVC's C4716 still requires every
+          // instantiation of this lambda to end in a return or transfer of control.
+          throw std::logic_error("unsupported grammar cache key");
+#endif
         }
       },
       key

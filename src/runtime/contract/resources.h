@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/compat/uint128.h"
 #include "core/transfer_work.h"
 #include "core/context_pool.h"
 #include "runtime/contract/request.h"
@@ -88,11 +89,11 @@ struct PrefillWork {
     result.tokens                       = suffix_tokens;
     result.vision_items                 = vision_items;
     result.vision_patches               = vision_patches;
-    const unsigned __int128 suffix      = suffix_tokens;
-    const unsigned __int128 linear      = static_cast<unsigned __int128>(prefix_tokens) * suffix;
-    const unsigned __int128 triangular  = suffix * (suffix + 1U) / 2U;
-    constexpr unsigned __int128 maximum = ~static_cast<unsigned __int128>(0);
-    const unsigned __int128 attention =
+    const UInt128 suffix      = suffix_tokens;
+    const UInt128 linear      = static_cast<UInt128>(prefix_tokens) * suffix;
+    const UInt128 triangular  = suffix * (suffix + 1U) / 2U;
+    constexpr UInt128 maximum = ~static_cast<UInt128>(0);
+    const UInt128 attention =
         triangular > maximum - linear ? maximum : linear + triangular;
     result.attention_pairs = attention > std::numeric_limits<std::uint64_t>::max()
                                  ? std::numeric_limits<std::uint64_t>::max()

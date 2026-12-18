@@ -1219,14 +1219,15 @@ void QsaKvMem::materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectA
 
         // Spin-poll mapped host seq_done (0 cudaMemcpyAsync, 0 cudaEventSynchronize!).
         auto* host_seq = reinterpret_cast<std::uint32_t*>(mapped_host_);
+        std::atomic_ref<std::uint32_t> host_seq_ref(*host_seq);
         std::uint64_t spins = 0;
-        while (__atomic_load_n(host_seq, __ATOMIC_ACQUIRE) != expected) {
+        while (host_seq_ref.load(std::memory_order_acquire) != expected) {
             cpu_relax();
             if ((++spins & 0x1FFFFFu) == 0u) {
                 CudaDeviceScope scope(cuda.device());
                 const cudaError_t q = cudaStreamQuery(cuda.stream());
                 if (q == cudaSuccess) {
-                    if (__atomic_load_n(host_seq, __ATOMIC_ACQUIRE) == expected) break;
+                    if (host_seq_ref.load(std::memory_order_acquire) == expected) break;
                     throw std::runtime_error("QsaKvMem: mapped collect completed without seq update");
                 }
                 if (q != cudaErrorNotReady) {
@@ -1247,8 +1248,9 @@ void QsaKvMem::materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectA
             }
         }
         ++stats_.mapped_spin_waits;
-        miss_count = __atomic_load_n(reinterpret_cast<const std::uint32_t*>(mapped_host_ + 64),
-                                     __ATOMIC_RELAXED);
+        miss_count = std::atomic_ref<std::uint32_t>(
+                         *reinterpret_cast<std::uint32_t*>(mapped_host_ + 64))
+                         .load(std::memory_order_relaxed);
         if (miss_count == 0) {
             if (do_prefill_warmup) {
                 used_bmp = reinterpret_cast<const std::uint32_t*>(

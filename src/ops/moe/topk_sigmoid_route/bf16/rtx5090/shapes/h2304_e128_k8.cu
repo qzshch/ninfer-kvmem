@@ -1,3 +1,4 @@
+#include "ops/common/cuda/tma_descriptor_block.cuh"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/linear/kernels/bf16/bf16_template_launch.cuh"
 #include "ops/moe/topk_sigmoid_route/dispatch.h"
@@ -159,11 +160,15 @@ struct TmaRouting {
 
 template <class Schedule, int Blocks, int Splits>
 __global__ __launch_bounds__(Schedule::kThreads) void __cluster_dims__(Blocks, 1, Splits)
-    fused_tma(const __grid_constant__ Bf16TmaDescriptors maps, RouteOutput out, int offset,
-              int count) {
+    fused_tma(NINFER_BF16_TMA_DESCRIPTOR_PARAM maps, RouteOutput out, int offset, int count) {
     using Epilogue = TmaRouting<Blocks, Splits>;
-    bf16_a16_tma_mma_body<Schedule, false, RouteOutput, Epilogue, Splits>(maps, out, Epilogue{}, E,
-                                                                          H, offset, count);
+    bf16_a16_tma_mma_body<Schedule, false, RouteOutput, Epilogue, Splits>(
+#ifdef _WIN32
+        *maps,
+#else
+        maps,
+#endif
+        out, Epilogue{}, E, H, offset, count);
 }
 
 struct LogitsOutput {
@@ -241,10 +246,24 @@ void launch_fused_tma(const Bf16A16Operands& p, float*, RouteOutput out, cudaStr
     constexpr int bytes =
         bf16_tma_scratch_bytes<Schedule, TmaRouting<Blocks, Splits>> + Schedule::kBarrierBytes;
     const auto maps = make_bf16_tma_descriptors<Schedule>(p);
+#ifdef _WIN32
+    // MSVC cannot pass the alignas(128) descriptor block by value; hand the kernel a
+    // device-side copy, matching NINFER_BF16_TMA_DESCRIPTOR_PARAM.
+    Bf16TmaDescriptorBlock descriptor_block(stream);
+    ninfer_tma_store_descriptor(descriptor_block.device, &maps, sizeof(maps), stream);
+#endif
     common::prepare_shared<bytes, kernel, true>();
     common::for_each_token_slice(p.tokens, TileTokens, [&](int offset, int count) {
         const dim3 grid(common::div_up(count, TileTokens) * Blocks, 1, Splits);
-        kernel<<<grid, Schedule::kThreads, bytes, stream>>>(maps, out, offset, count);
+        // The kernel pointer must be spelled directly here: MSVC rejects launching a
+        // __global__ through a pointer captured from function scope (C2326).
+#ifdef _WIN32
+        fused_tma<Schedule, Blocks, Splits><<<grid, Schedule::kThreads, bytes, stream>>>(
+            descriptor_block.device, out, offset, count);
+#else
+        fused_tma<Schedule, Blocks, Splits><<<grid, Schedule::kThreads, bytes, stream>>>(
+            maps, out, offset, count);
+#endif
         CUDA_CHECK(cudaGetLastError());
     });
 }

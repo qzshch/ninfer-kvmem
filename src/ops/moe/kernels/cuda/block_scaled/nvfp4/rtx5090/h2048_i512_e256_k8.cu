@@ -188,7 +188,7 @@ void launch_vector_gate(const Tensor& x, const ExpertMatrixDeviceView& bank, con
     constexpr int warps = 8;
     const int grid      = std::min(K * I / warps, execution.multiprocessor_count() * 3);
     if (programmatic) {
-        CUDA_CHECK(pdl::launch_dependent({grid, warps * 32, 0, stream},
+        CUDA_CHECK(pdl::launch_dependent({dim3(grid), dim3(warps * 32), 0, stream},
                                          decode_vector_gate<warps, true>, input, bank, ids,
                                          subset.kind, mask, s.decode_product));
     } else {
@@ -324,13 +324,14 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
             MoeEpilogue mode, Tensor& destination, const Storage& s, TokenValidity validity,
             CudaExecutionView execution, bool programmatic, bool shared_prepared) {
     const int tokens = x.ne[1];
+    const int vector_max = vector_batch_max();
     if (subset.kind != ExpertSubsetKind::None) {
-        if (tokens > kDecode && tokens <= kSmallBatch) {
+        if (tokens > kDecode && tokens <= vector_max) {
             launch_small(x, experts, routes, subset, shared, mode, destination, s, validity,
                          execution, shared_prepared);
             return;
         }
-        if (tokens > kSmallBatch) {
+        if (tokens > vector_max) {
             launch_grouped(x, profile, experts, routes, subset, s, execution, programmatic);
         } else if (shared) {
             if (!shared_prepared) launch_shared_gate(x, *shared, s, execution);

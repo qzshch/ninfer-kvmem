@@ -8,6 +8,8 @@
 #include "runtime/engine/context_cache/reclaim_selection.h"
 #include "runtime/engine/context_cache/recovery_cost.h"
 
+#include "core/compat/uint128.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -2729,10 +2731,10 @@ private:
         if (left.waiting != right.waiting) { return left.waiting > right.waiting; }
         if (left.priority.reused() != right.priority.reused()) { return !left.priority.reused(); }
         const auto a =
-            static_cast<unsigned __int128>(add_recovery_cost(left.loss, left.action_cost)) *
+            static_cast<UInt128>(add_recovery_cost(left.loss, left.action_cost)) *
             right.units;
         const auto b =
-            static_cast<unsigned __int128>(add_recovery_cost(right.loss, right.action_cost)) *
+            static_cast<UInt128>(add_recovery_cost(right.loss, right.action_cost)) *
             left.units;
         if (a != b) return a < b;
         if (left.priority.last_demand != right.priority.last_demand)

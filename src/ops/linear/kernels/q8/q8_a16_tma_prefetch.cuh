@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/common/cuda/tma_descriptor_block.cuh"
 #include "ops/linear/kernels/q8/q8_a16_tma.cuh"
 
 namespace ninfer::ops::detail {
@@ -30,8 +31,13 @@ struct Q8A16TmaPrefetchStorage {
 
 template <class Cfg, bool Full, class Output, class Epilogue>
 __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tma_prefetch_kernel(
-    Q8LinearOperands operands, const __grid_constant__ Q8A16TmaDescriptors maps, Output output,
+    Q8LinearOperands operands, NINFER_Q8_TMA_DESCRIPTOR_PARAM maps, Output output,
     Epilogue epilogue, int token_begin, int token_count) {
+#ifdef _WIN32
+    const Q8A16TmaDescriptors* descriptor_block = maps;
+#else
+    const Q8A16TmaDescriptors* descriptor_block = &maps;
+#endif
     const auto* __restrict__ scales = operands.scales;
     const int m = operands.rows, k = Cfg::kStaticK > 0 ? Cfg::kStaticK : operands.k,
               n                     = token_begin + token_count;
@@ -113,7 +119,8 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
         if (tid == 0) {
             auto* barrier = &ready[stage];
             common::cta_mbarrier_arrive_expect_tx(barrier, BN * BK * 2);
-            common::tma_load_2d(Bs[stage], &maps.x, (k_tile_begin + kt) * BK, n0, barrier);
+            common::tma_load_2d(Bs[stage], &descriptor_block->x, (k_tile_begin + kt) * BK, n0,
+                                barrier);
         }
     };
     auto prefetch_codes = [&](int group) {
@@ -121,7 +128,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
             if (tid == 0)
                 asm volatile(
                     "cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];" ::"l"(
-                        &maps.codes),
+                        &descriptor_block->codes),
                     "r"((k_tile_begin + group * Group) * BK), "r"(m0)
                     : "memory");
         }
@@ -132,8 +139,8 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
         if (tid == 0) {
             auto* barrier = &codes_ready[stage];
             common::cta_mbarrier_arrive_expect_tx(barrier, BM * BK * Group);
-            common::tma_load_2d(Cr[stage], &maps.codes, (k_tile_begin + group * Group) * BK, m0,
-                                barrier);
+            common::tma_load_2d(Cr[stage], &descriptor_block->codes,
+                                (k_tile_begin + group * Group) * BK, m0, barrier);
         }
     };
 
@@ -279,6 +286,12 @@ void launch_q8_a16_tma_prefetch(const Q8LinearOperands& operands, Output output,
         q8_a16_tensor_map(const_cast<std::uint8_t*>(operands.codes), CU_TENSOR_MAP_DATA_TYPE_UINT8,
                           operands.k, operands.rows, operands.k, 64 * Schedule::kCodeGroup,
                           Schedule::kBlockRows, CU_TENSOR_MAP_SWIZZLE_NONE);
+#ifdef _WIN32
+    // Pool-backed staging outside captures; resident arena slots inside child graph captures.
+    NinferTmaBlock block(sizeof(maps), stream);
+    auto* device_maps = block.as<Q8A16TmaDescriptors>();
+    ninfer_tma_store_descriptor(device_maps, &maps, sizeof(maps), stream);
+#endif
     common::for_each_token_slice(
         operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
             const dim3 grid(operands.rows / Schedule::kBlockRows,
@@ -290,8 +303,14 @@ void launch_q8_a16_tma_prefetch(const Q8LinearOperands& operands, Output output,
                 static_assert(bytes >= sizeof(Q8A16TmaPrefetchStorage<Schedule>) &&
                               bytes <= 99 * 1024);
                 (void)common::prepare_shared<bytes, kernel>();
-                kernel<<<grid, Schedule::kThreads, bytes, stream>>>(operands, maps, output,
-                                                                    epilogue, offset, count);
+                kernel<<<grid, Schedule::kThreads, bytes, stream>>>(operands,
+#ifdef _WIN32
+                                                                    device_maps,
+#else
+                                                                    maps,
+#endif
+                                                                    output, epilogue, offset,
+                                                                    count);
                 CUDA_CHECK(cudaGetLastError());
             };
             if (count % Schedule::kBlockTokens == 0)

@@ -70,6 +70,11 @@ struct CalibratedPlan {
     GraphMemorySummary graph;
 };
 
+// MSVC cannot perform CTAD from this aggregate template (C2641/C2440); the explicit
+// deduction guide restores `CalibratedPlan{plan, graph}` deduction on every toolchain.
+template <class Plan>
+CalibratedPlan(Plan, GraphMemorySummary) -> CalibratedPlan<Plan>;
+
 template <class Setup>
 auto replan(const Setup& setup, DeviceContext& device, const EngineOptions& options,
             const typename Setup::ExecutionPlan& candidate, std::size_t offered,
@@ -311,7 +316,12 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
     if (options.deployment && options.deployment->ranks.size() == 1) {
         const auto& node = options.deployment->nodes.front();
         for (const auto& [key, value] : node.environment)
+#ifdef _WIN32
+            // MSVC's CRT has no setenv; _putenv_s follows the same 0-on-success/errno convention.
+            if (_putenv_s(key.c_str(), value.c_str()))
+#else
             if (::setenv(key.c_str(), value.c_str(), 1))
+#endif
                 throw std::system_error(errno, std::generic_category(),
                                         "set local rank environment");
         rank_reader = std::make_unique<artifact::Reader>(node.artifact);

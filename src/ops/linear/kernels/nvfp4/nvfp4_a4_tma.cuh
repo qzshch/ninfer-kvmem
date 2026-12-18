@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/common/cuda/pipeline.cuh"
+#include "ops/common/cuda/tma_descriptor_block.cuh"
 #include "ops/common/cuda/memory.cuh"
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/host/launch.h"
@@ -33,6 +34,15 @@ struct alignas(128) Nvfp4A4TmaDescriptorSet {
     Nvfp4A4TmaDescriptors partitions[Partitions];
 };
 
+#ifdef _WIN32
+// MSVC cannot pass an alignas(128) struct by value as a kernel parameter (C2719). Keep the
+// descriptor block in a device buffer and hand the kernel a pointer; the TMA unit reads the
+// tensor map from that address. POSIX keeps the by-value __grid_constant__ spelling.
+#define NINFER_NVFP4_TMA_DESCRIPTOR_PARAM(Type) const Type* __restrict__
+#else
+#define NINFER_NVFP4_TMA_DESCRIPTOR_PARAM(Type) const __grid_constant__ Type
+#endif
+
 __device__ __forceinline__ const Nvfp4A4TmaDescriptors&
 nvfp4_tma_descriptor(const Nvfp4A4TmaDescriptors& descriptor) {
     return descriptor;
@@ -42,6 +52,19 @@ template <int Partitions>
 __device__ __forceinline__ const Nvfp4A4TmaDescriptors&
 nvfp4_tma_descriptor(const Nvfp4A4TmaDescriptorSet<Partitions>& descriptors) {
     return descriptors.partitions[blockIdx.z];
+}
+
+// Pointer forms for the _WIN32 kernel-parameter spelling; the by-value forms above remain
+// the POSIX paths.
+__device__ __forceinline__ const Nvfp4A4TmaDescriptors&
+nvfp4_tma_descriptor(const Nvfp4A4TmaDescriptors* descriptor) {
+    return *descriptor;
+}
+
+template <int Partitions>
+__device__ __forceinline__ const Nvfp4A4TmaDescriptors&
+nvfp4_tma_descriptor(const Nvfp4A4TmaDescriptorSet<Partitions>* descriptors) {
+    return descriptors->partitions[blockIdx.z];
 }
 
 template <class Schedule>
@@ -166,7 +189,7 @@ template <class Schedule, class Epilogue, class OutputPolicy, class Rows,
           class Descriptors = Nvfp4A4TmaDescriptors>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_tma_kernel(
-    const __grid_constant__ Descriptors descriptor_set, float alpha,
+    NINFER_NVFP4_TMA_DESCRIPTOR_PARAM(Descriptors) descriptor_set, float alpha,
     const __grid_constant__ Epilogue epilogue, const __grid_constant__ OutputPolicy output,
     int token_count, int output_rows, int input_rows, int token_offset) {
     const int K               = Schedule::kStaticK ? Schedule::kStaticK : input_rows;
@@ -420,14 +443,28 @@ void launch_nvfp4_a4_tma_mma(const Nvfp4A4Operands& p, Output output, Epilogue e
     if (!aligned(p.x) || !aligned(p.codes) || !aligned(p.scales) || !aligned(p.x_scales))
         throw std::invalid_argument("NVFP4 TMA operands require 16-byte alignment");
     const auto descriptors = make_nvfp4_a4_tma_descriptors<Schedule, Rows>(p);
-    constexpr int bytes    = sizeof(Nvfp4A4TmaSharedStorage<Schedule, Rows, Epilogue>);
-    constexpr auto kernel  = nvfp4_a4_tma_kernel<Schedule, Epilogue, Output, Rows>;
-    (void)common::prepare_shared<bytes, kernel, true>();
+#ifdef _WIN32
+    // Pool-backed staging outside captures; resident arena slots inside child graph captures.
+    NinferTmaBlock block(sizeof(descriptors), stream);
+    auto* device_descriptors = block.as<Nvfp4A4TmaDescriptors>();
+    ninfer_tma_store_descriptor(device_descriptors, &descriptors, sizeof(descriptors), stream);
+#endif
+    constexpr int bytes = sizeof(Nvfp4A4TmaSharedStorage<Schedule, Rows, Epilogue>);
+    // MSVC's CUDA frontend rejects launching a __global__ through a function pointer
+    // captured into a lambda (C2326); spell the kernel id directly at the launch site.
+    (void)common::prepare_shared<bytes, nvfp4_a4_tma_kernel<Schedule, Epilogue, Output, Rows>,
+                                 true>();
     common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const dim3 grid(p.rows / Schedule::kBlockRows,
                         common::div_up(count, Schedule::kBlockTokens));
-        kernel<<<grid, Schedule::kThreads, bytes, stream>>>(descriptors, p.alpha, epilogue, output,
-                                                            offset + count, p.rows, p.k, offset);
+        nvfp4_a4_tma_kernel<Schedule, Epilogue, Output, Rows><<<grid, Schedule::kThreads, bytes,
+                                                                stream>>>(
+#ifdef _WIN32
+            device_descriptors,
+#else
+            descriptors,
+#endif
+            p.alpha, epilogue, output, offset + count, p.rows, p.k, offset);
         CUDA_CHECK(cudaGetLastError());
     });
 }

@@ -25,11 +25,29 @@ private:
 struct DeviceMemorySnapshot {
     std::size_t cuda_free_bytes = 0, total_bytes = 0;
     std::size_t system_available_bytes = 0, system_total_bytes = 0;
+    // Commit headroom: the bytes a new allocation may still be charged for. Windows
+    // reports it as the gap between the commit limit (RAM plus pagefile) and the
+    // charge already held; Linux derives it from its commit accounting. It is a
+    // second, independent ceiling: pinned Host arenas -- and under WDDM the device
+    // allocations too -- are charged against it even while physical memory reads as
+    // free. Zero means the platform did not report it, and Host capacity is then
+    // judged by physical availability alone.
+    std::size_t system_commit_available_bytes = 0;
     bool shared_physical_memory = false;
 
     [[nodiscard]] std::size_t available_bytes() const noexcept {
         if (!shared_physical_memory) return cuda_free_bytes;
         return system_available_bytes < total_bytes ? system_available_bytes : total_bytes;
+    }
+
+    // Host backing needs both a physical page and its commit charge, so the binding
+    // figure is the smaller of the two. Judging Host capacity by physical memory
+    // alone is what let a 46 GiB private charge through a "32 GiB available" gate.
+    [[nodiscard]] std::size_t host_available_bytes() const noexcept {
+        if (!system_commit_available_bytes) return system_available_bytes;
+        return system_available_bytes < system_commit_available_bytes
+                   ? system_available_bytes
+                   : system_commit_available_bytes;
     }
 };
 
@@ -179,5 +197,38 @@ public:
 private:
     cudaEvent_t event_ = nullptr;
 };
+
+// A captured graph that owns memory pool nodes cannot be embedded with
+// cudaGraphAddChildGraphNode, and a kernel slice or patch must stay a pure kernel chain.
+// Regions with those requirements select staging allocations from a resident arena instead of
+// the stream-ordered pool.
+enum class CaptureScratch : std::uint8_t { Pool, Arena };
+
+// The policy covers allocations made by the current thread.
+[[nodiscard]] CaptureScratch capture_scratch() noexcept;
+
+// Selects the staging policy for a nested capture. Arena storage is reserved on entry, while
+// the thread is still outside capture.
+class CaptureScratchScope {
+public:
+    explicit CaptureScratchScope(CaptureScratch scratch) noexcept;
+    ~CaptureScratchScope() noexcept;
+    CaptureScratchScope(const CaptureScratchScope&)            = delete;
+    CaptureScratchScope& operator=(const CaptureScratchScope&) = delete;
+
+private:
+    CaptureScratch previous_;
+};
+
+// A never-rewound arena slot, 128-byte aligned. nullptr means the arena is exhausted or the
+// resident region could not be reserved, so the caller falls back to the pool.
+[[nodiscard]] void* capture_arena_allocate(std::size_t bytes) noexcept;
+
+// Reserves the arena while the thread is outside capture. Device construction calls it so graph
+// recording never has to allocate resident storage.
+void capture_arena_reserve() noexcept;
+
+// Diagnostics only: arena bytes handed out since the region was reserved.
+[[nodiscard]] std::size_t capture_arena_used() noexcept;
 
 } // namespace ninfer

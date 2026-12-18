@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/common/cuda/tma_descriptor_block.cuh"
 #include "ops/linear/kernels/nvfp4/nvfp4_a4_tma.cuh"
 #include "ops/common/numeric/convert.cuh"
 
@@ -81,17 +82,33 @@ void launch_nvfp4_a4_tma_split_linear(const Nvfp4A4Operands& p, Nvfp4A4Workspace
     for (int part = 0; part < parts; ++part)
         descriptors.partitions[part] = make_nvfp4_a4_tma_descriptors<Schedule, Nvfp4IdentityRows>(
             p, part * (p.k / parts), p.k / parts);
-    constexpr auto kernel = nvfp4_a4_tma_kernel<Schedule, Nvfp4A4PartialStore, Nvfp4A4PartialOutput,
-                                                Nvfp4IdentityRows, Descriptors>;
+#ifdef _WIN32
+    // Pool-backed staging outside captures; resident arena slots inside child graph captures.
+    NinferTmaBlock block(sizeof(descriptors), stream);
+    auto* device_descriptors = block.as<Descriptors>();
+    ninfer_tma_store_descriptor(device_descriptors, &descriptors, sizeof(descriptors), stream);
+#endif
+    // MSVC's CUDA frontend rejects launching a __global__ through a function pointer
+    // captured into a lambda (C2326); spell the kernel id directly at the launch site.
     constexpr int shared_bytes =
         sizeof(Nvfp4A4TmaSharedStorage<Schedule, Nvfp4IdentityRows, Nvfp4A4PartialStore>);
-    (void)common::prepare_shared<shared_bytes, kernel, true>();
+    (void)common::prepare_shared<shared_bytes,
+                                 nvfp4_a4_tma_kernel<Schedule, Nvfp4A4PartialStore,
+                                                     Nvfp4A4PartialOutput, Nvfp4IdentityRows,
+                                                     Descriptors>,
+                                 true>();
     const auto plane_elements = static_cast<std::int64_t>(p.rows) * p.tokens;
     common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const dim3 grid(p.rows / Schedule::kBlockRows,
                         common::div_up(count, Schedule::kBlockTokens), parts);
-        kernel<<<grid, Schedule::kThreads, shared_bytes, stream>>>(
-            descriptors, p.alpha, Nvfp4A4PartialStore{},
+        nvfp4_a4_tma_kernel<Schedule, Nvfp4A4PartialStore, Nvfp4A4PartialOutput, Nvfp4IdentityRows,
+                            Descriptors><<<grid, Schedule::kThreads, shared_bytes, stream>>>(
+#ifdef _WIN32
+            device_descriptors,
+#else
+            descriptors,
+#endif
+            p.alpha, Nvfp4A4PartialStore{},
             Nvfp4A4PartialOutput{workspace.partials, p.tokens}, offset + count, p.rows, p.k,
             offset);
         CUDA_CHECK(cudaGetLastError());

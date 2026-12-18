@@ -1,8 +1,14 @@
 #include "models/qwen4/ple/hash.h"
 
+#include "core/compat/uint128.h"
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 
 namespace ninfer::models::qwen4::ple {
 
@@ -17,7 +23,12 @@ TokenHasher::TokenHasher(const HashControls& controls) {
         const auto vocab = static_cast<std::uint64_t>(controls.vocab_sizes[h]);
         // floor(2^64 / vocab) underestimates the unsigned quotient by at most one.
         heads_[h] = {vocab,
+#ifdef _WIN32
+                     vocab == 1 ? 0
+                                : static_cast<std::uint64_t>((UInt128(1) << 64) / vocab),
+#else
                      vocab == 1 ? 0 : static_cast<std::uint64_t>((__uint128_t{1} << 64) / vocab),
+#endif
                      static_cast<std::uint32_t>(controls.offsets[h])};
     }
 }
@@ -41,8 +52,16 @@ void TokenHasher::hash(std::span<const std::int32_t> ids, std::array<std::int32_
             const auto& head     = heads_[h];
             std::uint64_t index  = 0;
             if (head.vocab != 1) {
+#if defined(__SIZEOF_INT128__)
                 const auto quotient =
                     static_cast<std::uint64_t>((__uint128_t{magnitude} * head.reciprocal) >> 64);
+#else
+                // MSVC's _umul128 returns the LOW word and writes the HIGH word through the
+                // out-pointer — the fastmod quotient is the high word.
+                std::uint64_t quotient_hi = 0;
+                (void)_umul128(magnitude, head.reciprocal, &quotient_hi);
+                const std::uint64_t quotient = quotient_hi;
+#endif
                 index = magnitude - quotient * head.vocab;
                 if (index >= head.vocab) index -= head.vocab;
                 if (negative && index) index = head.vocab - index;

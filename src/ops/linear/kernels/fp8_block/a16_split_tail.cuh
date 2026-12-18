@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/common/cuda/tma_descriptor_block.cuh"
 #include "ops/linear/kernels/fp8_block/a16_tail_plan.h"
 #include "ops/linear/kernels/fp8_block/a16_tma.cuh"
 
@@ -7,7 +8,7 @@ namespace ninfer::ops::detail {
 
 template <class S, bool Full, class O, class E>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a16_tail_kernel(
-    const __grid_constant__ Fp8TmaDescriptors maps, Fp8BlockA16Operands<> p, O output, E epilogue,
+    NINFER_FP8_TMA_DESCRIPTOR_PARAM maps, Fp8BlockA16Operands<> p, O output, E epilogue,
     float* partials, int token_offset, int full_tiles) {
     using P        = typename S::TailPlan;
     const int tail = int(blockIdx.x) % P::kTailTiles, rank = int(blockIdx.x) / P::kTailTiles;
@@ -15,7 +16,12 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a16
     const int first  = groups * rank / P::kParts;
     const int last   = groups * (rank + 1) / P::kParts;
     fp8_block_a16_tma_body<S, Full, true>(
-        maps, p, output, epilogue, token_offset, full_tiles + tail, first * (128 / S::kBlockK),
+#ifdef _WIN32
+        *maps,
+#else
+        maps,
+#endif
+        p, output, epilogue, token_offset, full_tiles + tail, first * (128 / S::kBlockK),
         (last - first) * (128 / S::kBlockK), partials + int(blockIdx.x) * P::kTileElements);
 }
 
@@ -57,6 +63,12 @@ void launch_fp8_block_a16_split_tail(const Fp8BlockA16Operands<>& p, O output, E
     constexpr int bytes = fp8_block_a16_tma_bytes<S, E>;
     static_assert(bytes <= 99 * 1024);
     const auto maps = fp8_block_a16_tma_descriptors<S>(p);
+#ifdef _WIN32
+    // Pool-backed staging outside captures; resident arena slots inside child graph captures.
+    NinferTmaBlock block(sizeof(maps), stream);
+    auto* device_maps = block.as<Fp8TmaDescriptors>();
+    ninfer_tma_store_descriptor(device_maps, &maps, sizeof(maps), stream);
+#endif
     if (!partials || reinterpret_cast<std::uintptr_t>(partials) % P::kAlignment)
         throw std::invalid_argument("FP8 block split tail requires aligned FP32 partials");
     common::for_each_token_slice(p.tokens, S::kBlockTokens, [&](int offset, int count) {
@@ -70,15 +82,25 @@ void launch_fp8_block_a16_split_tail(const Fp8BlockA16Operands<>& p, O output, E
             common::prepare_shared<bytes, prefix, true>();
             const auto prefix_tiles = plan.split_tail() ? plan.full_tiles() : plan.tiles;
             if (prefix_tiles) {
-                prefix<<<unsigned(prefix_tiles), S::kThreads, bytes, stream>>>(maps, slice, output,
-                                                                               epilogue, offset);
+                prefix<<<unsigned(prefix_tiles), S::kThreads, bytes, stream>>>(
+#ifdef _WIN32
+                    device_maps,
+#else
+                    maps,
+#endif
+                    slice, output, epilogue, offset);
                 CUDA_CHECK(cudaGetLastError());
             }
             if (!plan.split_tail()) return;
             constexpr auto tail = fp8_block_a16_tail_kernel<S, Full, O, E>;
             common::prepare_shared<bytes, tail, true>();
-            tail<<<P::kCtas, S::kThreads, bytes, stream>>>(maps, slice, output, epilogue, partials,
-                                                           offset, int(prefix_tiles));
+            tail<<<P::kCtas, S::kThreads, bytes, stream>>>(
+#ifdef _WIN32
+                device_maps,
+#else
+                maps,
+#endif
+                slice, output, epilogue, partials, offset, int(prefix_tiles));
             CUDA_CHECK(cudaGetLastError());
             fp8_block_a16_tail_reduce<S, Full>
                 <<<P::kTailTiles * S::kMmaRows * S::kMmaTokens, S::kConsumerThreads, 0, stream>>>(

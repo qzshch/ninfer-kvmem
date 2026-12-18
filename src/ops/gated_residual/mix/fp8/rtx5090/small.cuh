@@ -21,9 +21,14 @@ struct SmallDownSchedule
 // Partition scaling and nonlinearities belong to finish_small_down.
 template <class G, int Columns>
 __global__ __launch_bounds__(SmallDownSchedule<G, Columns>::kThreads,
-                             1) void down_small(const __grid_constant__ Fp8TmaDescriptors maps,
+                             1) void down_small(NINFER_FP8_TMA_DESCRIPTOR_PARAM maps,
                                                 float* partials) {
     if (threadIdx.x == 0) pdl::trigger_dependents();
+#ifdef _WIN32
+    const Fp8TmaDescriptors* descriptor_block = maps;
+#else
+    const Fp8TmaDescriptors* descriptor_block = &maps;
+#endif
     using S            = SmallDownSchedule<G, Columns>;
     constexpr int Rows = S::kBlockRows, K = S::kBlockK, Stages = S::kStages;
     constexpr int Steps = G::kSegmentK / K;
@@ -52,10 +57,10 @@ __global__ __launch_bounds__(SmallDownSchedule<G, Columns>::kThreads,
                 const int stage = kt % Stages;
                 common::cta_mbarrier_wait(empty + stage, 1U ^ ((kt / Stages) & 1U));
                 common::cta_mbarrier_arrive_expect_tx(full + stage, (Columns + Rows) * K);
-                common::tma_load_2d(x + stage * Columns * K, &maps.activation, (first_k + kt) * K,
-                                    token0, full + stage);
-                common::tma_load_2d(w + stage * Rows * K, &maps.weight, (first_k + kt) * K, row,
-                                    full + stage);
+                common::tma_load_2d(x + stage * Columns * K, &descriptor_block->activation,
+                                    (first_k + kt) * K, token0, full + stage);
+                common::tma_load_2d(w + stage * Rows * K, &descriptor_block->weight,
+                                    (first_k + kt) * K, row, full + stage);
             }
         }
         return;

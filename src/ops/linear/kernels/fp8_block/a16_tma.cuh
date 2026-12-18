@@ -1,4 +1,5 @@
 #pragma once
+#include "ops/common/cuda/tma_descriptor_block.cuh"
 #include "ops/common/quant/fp8.cuh"
 #include "ops/linear/kernels/fp8_block/operands.h"
 #include "ops/linear/kernels/fp8/native_common.cuh"
@@ -168,11 +169,16 @@ fp8_block_a16_tma_body(const Fp8TmaDescriptors& maps, Fp8BlockA16Operands<> p, O
 
 template <class S, bool Full, class O, class E, bool PairedRows = false>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a16_tma_kernel(
-    const __grid_constant__ Fp8TmaDescriptors maps, Fp8BlockA16Operands<> p, O output, E epilogue,
+    NINFER_FP8_TMA_DESCRIPTOR_PARAM maps, Fp8BlockA16Operands<> p, O output, E epilogue,
     int token_offset) {
     const int k = S::kStaticK ? S::kStaticK : p.k;
     fp8_block_a16_tma_body<S, Full, false, O, E, PairedRows>(
-        maps, p, output, epilogue, token_offset, int(blockIdx.x), 0, k / S::kBlockK, nullptr);
+#ifdef _WIN32
+        *maps,
+#else
+        maps,
+#endif
+        p, output, epilogue, token_offset, int(blockIdx.x), 0, k / S::kBlockK, nullptr);
 }
 
 template <class S, bool PairedRows = false>
@@ -197,6 +203,12 @@ template <class S, bool PairedRows = false, class O, class E>
 void launch_fp8_block_a16_tma(const Fp8BlockA16Operands<>& p, O output, E epilogue,
                               cudaStream_t stream) {
     const auto maps     = fp8_block_a16_tma_descriptors<S, PairedRows>(p);
+#ifdef _WIN32
+    // Pool-backed staging outside captures; resident arena slots inside child graph captures.
+    NinferTmaBlock block(sizeof(maps), stream);
+    auto* device_maps = block.as<Fp8TmaDescriptors>();
+    ninfer_tma_store_descriptor(device_maps, &maps, sizeof(maps), stream);
+#endif
     constexpr int bytes = fp8_block_a16_tma_bytes<S, E>;
     static_assert(bytes <= 99 * 1024);
     common::for_each_token_slice(p.tokens, S::kBlockTokens, [&](int offset, int count) {
@@ -209,8 +221,13 @@ void launch_fp8_block_a16_tma(const Fp8BlockA16Operands<>& p, O output, E epilog
         const auto run = [&]<bool Full>() {
             constexpr auto fn = fp8_block_a16_tma_kernel<S, Full, O, E, PairedRows>;
             common::prepare_shared<bytes, fn, true>();
-            fn<<<unsigned(blocks), S::kThreads, bytes, stream>>>(maps, slice, output, epilogue,
-                                                                 offset);
+            fn<<<unsigned(blocks), S::kThreads, bytes, stream>>>(
+#ifdef _WIN32
+                device_maps,
+#else
+                maps,
+#endif
+                slice, output, epilogue, offset);
             CUDA_CHECK(cudaGetLastError());
         };
         if (count % S::kBlockTokens == 0)

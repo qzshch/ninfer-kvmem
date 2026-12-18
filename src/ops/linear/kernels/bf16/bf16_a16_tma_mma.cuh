@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/common/cuda/pipeline.cuh"
+#include "ops/common/cuda/tma_descriptor_block.cuh"
 #include "ops/common/host/launch.h"
 #include "ops/common/numeric/math.h"
 #include "ops/linear/common/epilogue.cuh"
@@ -17,6 +18,15 @@ struct alignas(128) Bf16TmaDescriptors {
     CUtensorMap weight;
     CUtensorMap activation;
 };
+
+#ifdef _WIN32
+// MSVC cannot pass an alignas(128) struct by value as a kernel parameter (C2719). Keep the
+// descriptor block in a device buffer and hand the kernel a pointer; the TMA unit reads the
+// tensor map from that address. POSIX keeps the by-value __grid_constant__ spelling.
+#define NINFER_BF16_TMA_DESCRIPTOR_PARAM const Bf16TmaDescriptors* __restrict__
+#else
+#define NINFER_BF16_TMA_DESCRIPTOR_PARAM const __grid_constant__ Bf16TmaDescriptors
+#endif
 
 template <class Schedule>
 inline CUtensorMap bf16_tma_map(const __nv_bfloat16* pointer, int rows, int k, int block_rows,
@@ -207,11 +217,31 @@ template <class Schedule, bool FullTokens, class Output, class Epilogue, int Spl
           class WeightAccess = Bf16ContiguousTmaWeightAccess>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void bf16_a16_tma_mma_kernel(
-    const __grid_constant__ Bf16TmaDescriptors descriptors, Output output, Epilogue epilogue,
-    int rows, int input_rows, int token_offset, int count) {
+    NINFER_BF16_TMA_DESCRIPTOR_PARAM descriptors, Output output, Epilogue epilogue, int rows,
+    int input_rows, int token_offset, int count) {
     bf16_a16_tma_mma_body<Schedule, FullTokens, Output, Epilogue, Splits, WeightAccess>(
-        descriptors, output, epilogue, rows, input_rows, token_offset, count);
+#ifdef _WIN32
+        *descriptors,
+#else
+        descriptors,
+#endif
+        output, epilogue, rows, input_rows, token_offset, count);
 }
+
+#ifdef _WIN32
+// Descriptor staging comes from NinferTmaBlock: the stream-ordered pool serves ordinary
+// captures, while child graph and kernel patch bodies take resident arena slots.
+struct Bf16TmaDescriptorBlock {
+    NinferTmaBlock block;
+    Bf16TmaDescriptors* device = nullptr;
+
+    explicit Bf16TmaDescriptorBlock(cudaStream_t s)
+        : block(sizeof(Bf16TmaDescriptors), s), device(block.as<Bf16TmaDescriptors>()) {}
+
+    Bf16TmaDescriptorBlock(const Bf16TmaDescriptorBlock&)            = delete;
+    Bf16TmaDescriptorBlock& operator=(const Bf16TmaDescriptorBlock&) = delete;
+};
+#endif
 
 template <class Schedule, int Splits = 1, class Output, class Epilogue,
           class WeightAccess = Bf16ContiguousTmaWeightAccess>
@@ -225,6 +255,10 @@ void launch_bf16_a16_tma_mma(const Bf16A16Operands& p, Output output, Epilogue e
     }
     // Descriptors are launch-owned values, copied into kernel parameters during Graph capture.
     const auto descriptors = make_bf16_tma_descriptors<Schedule, WeightAccess>(p);
+#ifdef _WIN32
+    Bf16TmaDescriptorBlock descriptor_block(stream);
+    ninfer_tma_store_descriptor(descriptor_block.device, &descriptors, sizeof(descriptors), stream);
+#endif
     common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const auto blocks =
             static_cast<std::int64_t>(bf16_predicated_rows<Schedule>
@@ -240,7 +274,13 @@ void launch_bf16_a16_tma_mma(const Bf16A16Operands& p, Output output, Epilogue e
                 bf16_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes;
             common::prepare_shared<bytes, kernel, true>();
             kernel<<<dim3(static_cast<unsigned>(blocks), 1, Splits), Schedule::kThreads, bytes,
-                     stream>>>(descriptors, output, epilogue, p.rows, p.k, offset, count);
+                     stream>>>(
+#ifdef _WIN32
+                descriptor_block.device,
+#else
+                descriptors,
+#endif
+                output, epilogue, p.rows, p.k, offset, count);
             CUDA_CHECK(cudaGetLastError());
         };
         if (count % Schedule::kBlockTokens == 0)

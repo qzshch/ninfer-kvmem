@@ -32,6 +32,8 @@ ContextBucketSite::ContextBucketSite(ops::ContextBucketRange buckets, CudaExecut
 }
 
 void ContextBucketSite::record(CudaExecutionView cuda, const Capture& capture) {
+    // The recorded chain must be a pure kernel sequence for the patch variants to replace it.
+    CaptureScratchScope scratch(CaptureScratch::Arena);
     slice_.capture(cuda.stream(), [&] { capture(first_, cuda); });
     if (slice_.size() != patches_.front().params().size())
         throw std::logic_error("inline context bucket slice differs from its patch");
@@ -40,6 +42,7 @@ void ContextBucketSite::record(CudaExecutionView cuda, const Capture& capture) {
 
 void ContextBucketSite::record(CudaExecutionView cuda, const Capture& capture,
                                const moe::MixerSliceRecorder& recorder) const {
+    CaptureScratchScope scratch(CaptureScratch::Arena);
     if (recorder([&] { capture(first_, cuda); }) != patches_.front().params().size())
         throw std::logic_error("MoE context bucket slice differs from its patch");
 }
@@ -73,6 +76,9 @@ void ContextBucketSite::select(moe::LayerGraphExecutable& executable, std::size_
 }
 
 SlotPatchSite::SlotPatchSite(CudaExecutionView cuda, const Capture& capture) {
+    // A definition embedded with cudaGraphAddChildGraphNode may not own memory pool nodes, so
+    // staging allocations inside the body take resident arena slots.
+    CaptureScratchScope scratch(CaptureScratch::Arena);
     for (std::uint32_t slot = 0; slot < definitions_.size(); ++slot)
         definitions_[slot].capture(cuda.stream(), [&] { capture(slot, cuda); });
 }

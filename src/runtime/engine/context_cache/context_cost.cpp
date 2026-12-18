@@ -1,5 +1,7 @@
 #include "runtime/engine/context_cache/context_cost.h"
 
+#include "core/compat/uint128.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -12,7 +14,11 @@
 #include <system_error>
 #include <utility>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace ninfer::runtime {
 
@@ -23,7 +29,7 @@ const std::vector<ContextCostMachinePreset>& compiled_context_cost_defaults();
 namespace {
 
 using Json = nlohmann::json;
-using U128 = unsigned __int128;
+using U128 = UInt128;
 
 constexpr std::size_t direction_index(ContextTransferDirection direction) noexcept {
     return static_cast<std::size_t>(direction);
@@ -296,7 +302,11 @@ void write_document_atomic(const std::filesystem::path& path, const Json& docume
     if (!path.parent_path().empty()) { std::filesystem::create_directories(path.parent_path()); }
 
     std::filesystem::path temporary = path;
+#ifdef _WIN32
+    temporary += ".tmp." + std::to_string(static_cast<long long>(::GetCurrentProcessId())) + "." +
+#else
     temporary += ".tmp." + std::to_string(static_cast<long long>(::getpid())) + "." +
+#endif
                  std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     try {
         {

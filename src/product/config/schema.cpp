@@ -1,5 +1,7 @@
 #include "product/config/schema.h"
 
+#include "core/compat/uint128.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -245,15 +247,15 @@ std::uint64_t quantity(const RawValue& value, bool bytes, bool positive) {
         invalid("expected a nonnegative decimal quantity");
     while (!fraction.empty() && fraction.back() == '0') fraction.remove_suffix(1);
     if (fraction.size() > 30) invalid("quantity must resolve to whole bytes or milliseconds");
-    unsigned __int128 numerator = 0;
-    unsigned __int128 divisor   = 1;
+    UInt128 numerator = 0;
+    UInt128 divisor   = 1;
     for (char digit : fraction) {
         numerator = numerator * 10 + static_cast<unsigned>(digit - '0');
         divisor *= 10;
     }
     // Cancel before multiplication, preserving exact budgets across the entire uint64 range.
     auto denominator = divisor;
-    auto scale       = static_cast<unsigned __int128>(multiplier);
+    auto scale       = static_cast<UInt128>(multiplier);
     while (scale != 0) {
         const auto remainder = denominator % scale;
         denominator          = scale;

@@ -34,4 +34,7 @@ struct Q8A16OutputLaunch {
     }
 };
 
+template <class Output>
+Q8A16OutputLaunch(Q8LinearOperands, Output, cudaStream_t) -> Q8A16OutputLaunch<Output>;
+
 } // namespace ninfer::ops::detail

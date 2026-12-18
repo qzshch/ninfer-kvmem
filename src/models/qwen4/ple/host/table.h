@@ -38,7 +38,13 @@ private:
 
     struct Shard {
         struct Free {
-            void operator()(std::byte* ptr) const noexcept { std::free(ptr); }
+            void operator()(std::byte* ptr) const noexcept {
+#ifdef _WIN32
+                ::_aligned_free(ptr); // paired with _aligned_malloc allocation
+#else
+                std::free(ptr);
+#endif
+            }
         };
 
         std::unique_ptr<std::byte, Free> rows;

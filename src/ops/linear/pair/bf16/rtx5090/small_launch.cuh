@@ -76,7 +76,10 @@ void launch_bf16_pair_sliced(Bf16A16Operands a, Bf16A16Operands b, LinearBf16Out
     const int bytes       = common::prepare_shared<S::kSharedBytes, kernel, true>();
     common::for_each_token_slice(a.tokens, S::kBlockTokens, [&](int offset, int count) {
         const dim3 grid(a.rows / S::kBlockRows * common::div_up(count, S::kBlockTokens), 2);
-        kernel<<<grid, S::kThreads, bytes, stream>>>(a, b, ya, yb, offset, count);
+        // The kernel pointer must be spelled directly here: MSVC rejects launching a
+        // __global__ through a pointer captured from function scope (C2326).
+        bf16_pair_sliced_kernel<S><<<grid, S::kThreads, bytes, stream>>>(
+            a, b, ya, yb, offset, count);
         CUDA_CHECK(cudaGetLastError());
     });
 }

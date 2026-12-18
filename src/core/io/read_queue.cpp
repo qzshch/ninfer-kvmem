@@ -1,5 +1,223 @@
 #include "core/io/read_queue.h"
 
+#ifdef _WIN32
+
+// Windows I/O completion port implementation. Files registered with the queue
+// are direct (FILE_FLAG_NO_BUFFERING) handles, which always support
+// overlapped I/O: ReadFile posts to the completion port on every completion.
+// wake() posts a synthetic completion through WakeIoCompletion; it is
+// recognizable because its overlapped pointer is null.
+
+#include <windows.h>
+
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <system_error>
+#include <vector>
+
+namespace ninfer::io {
+namespace {
+
+int win_errno(DWORD error) {
+    switch (error) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+        return ENOENT;
+    case ERROR_ACCESS_DENIED:
+        return EACCES;
+    case ERROR_INVALID_PARAMETER:
+    case ERROR_INVALID_FLAGS:
+        return EINVAL;
+    case 1140L: // ERROR_INSUFFICIENT_DISK_SPACE (absent from this SDK's winerror.h)
+        return ENOSPC;
+    default:
+        return EIO;
+    }
+}
+
+void check(bool ok, const char* operation) {
+    if (!ok) throw std::system_error(win_errno(::GetLastError()), std::generic_category(),
+                                     operation);
+}
+
+} // namespace
+
+struct DirectReadQueue::Impl {
+    struct Slot {
+        DirectRead request{};
+        bool busy = false;
+        // Doubles as per-request result storage: on an asynchronous failure
+        // the I/O manager stores the error code in OVERLAPPED::Internal.
+        OVERLAPPED overlapped{};
+    };
+
+    HANDLE port = nullptr;
+    bool initialized = false;
+    bool closed      = false;
+    std::uint32_t capacity = 0;
+    std::size_t pending    = 0;
+    std::vector<FileView> files;
+    std::vector<MemorySpan> buffers;
+    std::vector<Slot> slots;
+
+    ~Impl() {
+        if (initialized && port) ::CloseHandle(port);
+    }
+};
+
+DirectReadQueue::DirectReadQueue(std::span<const FileView> files,
+                                 std::span<const MemorySpan> buffers, std::uint32_t capacity)
+    : impl_(std::make_unique<Impl>()) {
+    if (!capacity || capacity > buffers.size() || files.empty() ||
+        files.size() > std::numeric_limits<std::uint32_t>::max() || buffers.size() > 65535)
+        throw std::invalid_argument("invalid direct read queue capacity");
+    auto& p    = *impl_;
+    p.capacity = capacity;
+    p.files.assign(files.begin(), files.end());
+    p.buffers.assign(buffers.begin(), buffers.end());
+    p.slots.resize(buffers.size());
+    for (const auto file : files)
+        if (file.mode != ReadMode::Direct || file.descriptor < 0)
+            throw std::invalid_argument("read queue requires direct files");
+    for (std::size_t i = 0; i < buffers.size(); ++i) {
+        const auto buffer = buffers[i];
+        validate_memory(buffer);
+        if (buffer.device != Device::cpu() || !buffer.bytes ||
+            buffer.bytes > std::numeric_limits<DWORD>::max())
+            throw std::invalid_argument("read queue requires nonempty Host buffers");
+        for (const auto file : files)
+            validate_direct_read(file, 0, {static_cast<std::byte*>(buffer.data), buffer.bytes});
+        const auto begin = reinterpret_cast<std::uintptr_t>(buffer.data);
+        for (std::size_t j = 0; j < i; ++j) {
+            const auto other = reinterpret_cast<std::uintptr_t>(buffers[j].data);
+            if (begin < other + buffers[j].bytes && other < begin + buffer.bytes)
+                throw std::invalid_argument("read queue buffers overlap");
+        }
+    }
+    p.port = ::CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
+    check(p.port != nullptr, "initialize direct read queue");
+    p.initialized = true;
+}
+
+DirectReadQueue::~DirectReadQueue() {
+    try {
+        close();
+        drain();
+    } catch (...) {
+        // Releasing borrowed buffers with unknown kernel writers would violate ownership.
+        std::terminate();
+    }
+}
+
+ReadAdmission DirectReadQueue::try_enqueue(DirectRead request) {
+    auto& p = *impl_;
+    if (p.closed) return ReadAdmission::Closed;
+    if (p.pending == p.capacity) return ReadAdmission::Full;
+    if (request.file_index >= p.files.size() || request.buffer_index >= p.buffers.size() ||
+        !request.bytes)
+        throw std::invalid_argument("invalid direct read request");
+    auto& slot        = p.slots[request.buffer_index];
+    const auto buffer = p.buffers[request.buffer_index];
+    if (slot.busy || request.bytes > buffer.bytes)
+        throw std::invalid_argument("direct read buffer is busy or too small");
+    validate_direct_read(p.files[request.file_index], request.file_offset,
+                         {static_cast<std::byte*>(buffer.data), request.bytes});
+    auto& overlapped = slot.overlapped;
+    overlapped.Offset     = static_cast<DWORD>(request.file_offset & 0xFFFFFFFFu);
+    overlapped.OffsetHigh = static_cast<DWORD>(request.file_offset >> 32);
+    overlapped.hEvent     = nullptr;
+    overlapped.Internal   = 0;
+    const BOOL issued = ::ReadFile(
+        reinterpret_cast<HANDLE>(p.files[request.file_index].descriptor), buffer.data,
+        request.bytes, nullptr, &overlapped);
+    if (!issued) {
+        const DWORD error = overlapped.Internal ? overlapped.Internal : ::GetLastError();
+        if (error != ERROR_IO_PENDING)
+            throw std::system_error(win_errno(error), std::generic_category(),
+                                    "direct read submission");
+    }
+    slot.request = request;
+    slot.busy    = true;
+    ++p.pending;
+    return ReadAdmission::Accepted;
+}
+
+void DirectReadQueue::submit() {
+    // Overlapped ReadFile issues immediately; nothing to batch.
+}
+
+std::size_t DirectReadQueue::poll(std::span<ReadCompletion> output) {
+    auto& p           = *impl_;
+    std::size_t count = 0;
+    while (count < output.size()) {
+        DWORD bytes = 0;
+        DWORD_PTR key = 0;
+        LPOVERLAPPED overlapped = nullptr;
+        if (!::GetQueuedCompletionStatus(p.port, &bytes, &key, &overlapped, 0)) {
+            const DWORD error = ::GetLastError();
+            if (error == ERROR_IO_PENDING) break; // Queue empty.
+            check(false, "poll direct read completion");
+        }
+        if (!overlapped)
+            break; // A wake() synthetic completion; it was never counted as pending.
+        auto& slot = *reinterpret_cast<Impl::Slot*>(key);
+        if (!slot.busy) throw std::logic_error("unmatched direct read completion");
+        const DWORD io_error = overlapped->Internal;
+        output[count++] = {slot.request.tag, static_cast<std::uint32_t>(&slot - p.slots.data()),
+                           io_error ? 0 : bytes, io_error ? win_errno(io_error) : 0};
+        slot.busy = false;
+        --p.pending;
+    }
+    return count;
+}
+
+ReadWake DirectReadQueue::wait() {
+    auto& p = *impl_;
+    DWORD bytes = 0;
+    DWORD_PTR key = 0;
+    LPOVERLAPPED overlapped = nullptr;
+    if (!::GetQueuedCompletionStatus(p.port, &bytes, &key, &overlapped, INFINITE) &&
+        ::GetLastError() != ERROR_IO_PENDING)
+        check(false, "wait for direct reads");
+    if (!overlapped)
+        return ReadWake::Signalled; // Synthetic completion from wake().
+    // Re-offer the real completion so poll() consumes it normally.
+    const DWORD io_error = overlapped->Internal;
+    if (!::PostQueuedCompletionStatus(p.port, io_error ? 0 : bytes, key, overlapped))
+        check(false, "reoffer direct read completion");
+    return ReadWake::Completion;
+}
+
+void DirectReadQueue::wake() {
+    // Posts a synthetic completion (null overlapped) that wakes a blocked
+    // GetQueuedCompletionStatus without consuming a real one. Posting with a
+    // null overlapped is the portable form of Win10 1809's WakeIoCompletion;
+    // both yield an indistinguishable null-overlapped completion, so wait()
+    // treats the result as Signalled on every OS generation.
+    if (!::PostQueuedCompletionStatus(impl_->port, 0, 0, nullptr))
+        check(false, "wake direct read queue");
+}
+
+void DirectReadQueue::close() {
+    impl_->closed = true;
+    submit();
+}
+
+void DirectReadQueue::drain() {
+    submit();
+    std::array<ReadCompletion, 128> completions;
+    while (impl_->pending)
+        if (!poll(completions)) (void)wait();
+}
+
+std::size_t DirectReadQueue::outstanding() const noexcept { return impl_->pending; }
+
+} // namespace ninfer::io
+
+#else
+
 #include <liburing.h>
 
 #include <algorithm>
@@ -153,7 +371,6 @@ std::size_t DirectReadQueue::poll(std::span<ReadCompletion> output) {
                            cqe->res < 0 ? -cqe->res : 0};
         slot.busy       = false;
         --p.pending;
-        io_uring_cqe_seen(&p.ring, cqe);
     }
     return count;
 }
@@ -201,3 +418,5 @@ void DirectReadQueue::drain() {
 std::size_t DirectReadQueue::outstanding() const noexcept { return impl_->pending; }
 
 } // namespace ninfer::io
+
+#endif // _WIN32

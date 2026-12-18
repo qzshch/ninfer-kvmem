@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/common/cuda/tma_descriptor_block.cuh"
 #include "ops/common/host/operands.h"
 #include "ops/gated_residual/mix/fp8/kernel/input.cuh"
 #include "ops/gated_residual/mix/fp8/rtx5090/dispatch.h"
@@ -114,11 +115,22 @@ void launch_encoded_segments(const Weight& weight, int m, float* j, Fp8A8Workspa
     const Fp8TmaDescriptors maps{fp8_tma_map(down.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
                                  fp8_tma_map(static_cast<const std::uint8_t*>(weight.qdata),
                                              G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
+#ifdef _WIN32
+    // MSVC cannot pass the alignas(128) descriptor block by value; hand the kernel a
+    // device-side copy, matching NINFER_FP8_TMA_DESCRIPTOR_PARAM.
+    Fp8TmaDescriptorBlock descriptor_block(stream);
+    ninfer_tma_store_descriptor(descriptor_block.device, &maps, sizeof(maps), stream);
+#endif
     constexpr auto kernel = down_small<G, Columns>;
     const int bytes       = common::prepare_shared<D::kSharedBytes, kernel, true>();
     const dim3 grid(G::kRank / D::kBlockRows * G::kSegmentPartitions,
                     G::kTokenMajorPartials ? common::div_up(m, Columns) : 1);
-    kernel<<<grid, D::kThreads, bytes, stream>>>(maps, down.partials);
+#ifdef _WIN32
+    down_small<G, Columns><<<grid, D::kThreads, bytes, stream>>>(descriptor_block.device,
+                                                                 down.partials);
+#else
+    down_small<G, Columns><<<grid, D::kThreads, bytes, stream>>>(maps, down.partials);
+#endif
     CUDA_CHECK(cudaGetLastError());
 
     CUDA_CHECK(

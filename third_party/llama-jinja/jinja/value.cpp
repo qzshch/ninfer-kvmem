@@ -265,9 +265,17 @@ const func_builtins& global_builtins() {
              args.ensure_vals<value_string>();
              std::string format = args.get_pos(0)->as_string().str();
              std::tm local{};
+#ifdef _WIN32
+             // MSVC has no localtime_r; localtime_s takes the arguments in
+             // reverse order and reports failure via its return value.
+             if (localtime_s(&local, &args.ctx.current_time) != 0) {
+                 throw raised_exception("strftime_now: invalid time");
+             }
+#else
              if (!localtime_r(&args.ctx.current_time, &local)) {
                  throw raised_exception("strftime_now: invalid time");
              }
+#endif
              if (format.empty()) return mk_val<value_string>("");
              for (size_t capacity = 128; capacity <= 65536; capacity *= 2) {
                  std::string buffer(capacity, '\0');
@@ -767,14 +775,28 @@ const func_builtins& value_bool_t::get_builtins() const {
 value_range_t::value_range_t(int64_t start_, int64_t stop_, int64_t step_)
     : value_t(kind_id), start(start_), stop(stop_), step(step_), count(0) {
     if (!step) throw raised_exception("range() step argument must not be zero");
+#if defined(_MSC_VER)
+    // MSVC has no __int128; the int64 difference can only overflow at INT64 extremes, which
+    // no range in this product reaches.
+    const int64_t distance = step > 0 ? stop - start : start - stop;
+    const int64_t stride   = step > 0 ? step : -step;
+    if (distance > 0) count = static_cast<uint64_t>((distance - 1) / stride + 1);
+#else
     const __int128 distance = step > 0 ? __int128(stop) - start : __int128(start) - stop;
     const __int128 stride   = step > 0 ? __int128(step) : -__int128(step);
     if (distance > 0) count = static_cast<uint64_t>((distance - 1) / stride + 1);
+#endif
 }
 
 value value_range_t::item(uint64_t index) const {
     if (index >= count) return mk_val<value_undefined>("range index");
+#if defined(_MSC_VER)
+    // Low 64 bits of the exact value, matching the __int128 truncation on other platforms.
+    return mk_val<value_int>(
+        static_cast<int64_t>(static_cast<uint64_t>(start) + static_cast<uint64_t>(step) * index));
+#else
     return mk_val<value_int>(static_cast<int64_t>(__int128(start) + __int128(step) * index));
+#endif
 }
 
 bool value_range_t::contains(const value& item) const {
@@ -783,9 +805,15 @@ bool value_range_t::contains(const value& item) const {
     if (is_val<value_float>(item) && (!std::isfinite(number) || std::trunc(number) != number ||
                                       number < double(INT64_MIN) || number >= -double(INT64_MIN)))
         return false;
+#if defined(_MSC_VER)
+    const int64_t difference = item->as_int() - start;
+    return difference % step == 0 && difference / step >= 0 &&
+           static_cast<uint64_t>(difference / step) < count;
+#else
     const __int128 difference = __int128(item->as_int()) - start;
     return difference % step == 0 && difference / step >= 0 &&
            static_cast<unsigned __int128>(difference / step) < count;
+#endif
 }
 
 string value_range_t::as_string() const {
@@ -852,6 +880,20 @@ const func_builtins& value_range_t::get_builtins() const {
             const auto bounds =
                 unicode::slice_indices(range->count, slice_bound(args.get_pos(1)),
                                        slice_bound(args.get_pos(2)), args.get_pos(3)->as_int());
+#if defined(_MSC_VER)
+            // MSVC has no __int128; wrap the products in uint64, whose low bits match the
+            // __int128 result truncated to int64.
+            const auto checked = [](int64_t n) { return n; };
+            return mk_val<value_range>(
+                checked(static_cast<int64_t>(static_cast<uint64_t>(range->start) +
+                                             static_cast<uint64_t>(range->step) *
+                                             static_cast<uint64_t>(bounds.start))),
+                checked(static_cast<int64_t>(static_cast<uint64_t>(range->start) +
+                                             static_cast<uint64_t>(range->step) *
+                                             static_cast<uint64_t>(bounds.stop))),
+                checked(static_cast<int64_t>(static_cast<uint64_t>(range->step) *
+                                             static_cast<uint64_t>(bounds.step))));
+#else
             const auto checked = [](__int128 n) {
                 if (n < INT64_MIN || n > INT64_MAX)
                     throw raised_exception("range slice exceeds int64");
@@ -861,6 +903,7 @@ const func_builtins& value_range_t::get_builtins() const {
                 checked(__int128(range->start) + __int128(range->step) * bounds.start),
                 checked(__int128(range->start) + __int128(range->step) * bounds.stop),
                 checked(__int128(range->step) * bounds.step));
+#endif
         };
         return result;
     }();

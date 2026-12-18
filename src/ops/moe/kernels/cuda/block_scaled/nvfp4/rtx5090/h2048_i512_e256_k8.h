@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cuda_bf16.h>
+#include <cstdlib>
 
 namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048 {
 
@@ -15,8 +16,32 @@ namespace grouped = block_scaled::clamped;
 inline constexpr int kDecode = 1, kSmallBatch = 16, kSingleBlock = 32, kWide = 128;
 inline constexpr int kShortLoad = 8, kMediumLoad = 32;
 inline constexpr int kSharedA8 = 49;
-inline constexpr std::array kAllocationBoundaries{kDecode + 1, kSmallBatch + 1, kSingleBlock + 1,
-                                                  kSharedA8, kWide};
+// Every vector_batch_max() setting switches workspace families between 1 and 16
+// tokens, so the sweep points bracket each candidate bound as well as the
+// compile-time path changes.
+inline constexpr std::array kAllocationBoundaries{kDecode + 1,  3,   5,   9,   12,
+                                                  kSmallBatch + 1, kSingleBlock + 1, kSharedA8,
+                                                  kWide};
+
+// Largest token count that still uses the fused vector (SIMT) expert path. Above
+// it the grouped block-scaled MMA path takes over, which streams the expert
+// weights several times faster: an eight-token speculative verify round measured
+// 22.8 ms on the vector path against 5.1 ms grouped, and four tokens 12.4 ms
+// against 4.2 ms. The vector path therefore only stays enabled for the single
+// token decode, where its one-kernel latency floor still wins.
+//
+// NINFER_MOE_VECTOR_MAX overrides the bound for A/B measurements; 0 also moves
+// single-token decode onto the grouped path. It is read once, before any
+// workspace is sized, so planning and launch always agree.
+inline int vector_batch_max() {
+    static const int bound = [] {
+        const char* text = std::getenv("NINFER_MOE_VECTOR_MAX");
+        int value        = text ? std::atoi(text) : kDecode;
+        value            = value < 0 ? 0 : (value > kSmallBatch ? kSmallBatch : value);
+        return value;
+    }();
+    return bound;
+}
 
 inline int job_columns(int tokens) { return tokens < kWide ? 32 : 64; }
 
@@ -54,7 +79,9 @@ inline int histogram_tiles(int assignments) {
 }
 
 struct Storage {
-    SmallGroups small{};
+    // The member cannot be named "small": on Windows every TU whose include chain
+    // reaches the NVTX/Windows RPC headers gets rpcndr.h's legacy "#define small char".
+    SmallGroups small_groups{};
     PackedRows small_input{}, small_product{};
     int* histograms = nullptr;
     grouped::Storage experts;
@@ -88,25 +115,29 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
         return static_cast<int*>(arena.alloc(DType::I32, {count}).data);
     };
     auto& e = s.experts;
-    if (tokens <= kSmallBatch) {
+    const bool vector_path = tokens <= vector_batch_max();
+    if (vector_path) {
         s.decode_product =
             static_cast<__nv_bfloat16*>(arena.alloc(DType::BF16, {I, assignments}).data);
-        if (tokens > kDecode) {
-            s.small = {static_cast<SmallExpert*>(
-                           arena.alloc_bytes(sizeof(SmallExpert) * assignments).data),
-                       ints(1)};
-            if (shared && allow_a4(profile)) {
-                // Both precision paths share the product allocation. The packed path
-                // also fits its token-major input in the retired BF16 capacity.
-                static_assert(K * (I / 2 + I / 16) + H / 2 + H / 16 <=
-                              K * I * sizeof(__nv_bfloat16));
-                auto* data      = reinterpret_cast<std::uint8_t*>(s.decode_product);
-                s.small_product = {data, data + assignments * (I / 2)};
-                auto* input     = s.small_product.scales + assignments * (I / 16);
-                s.small_input   = {input, input + tokens * (H / 2)};
-            }
+    }
+    // The fused decode control kernel groups routes for every token count it
+    // serves, so route groups stay allocated when experts use the path below.
+    if (tokens > kDecode && tokens <= kSmallBatch) {
+        s.small_groups = {static_cast<SmallExpert*>(
+                              arena.alloc_bytes(sizeof(SmallExpert) * assignments).data),
+                          ints(1)};
+        if (vector_path && shared && allow_a4(profile)) {
+            // Both precision paths share the product allocation. The packed path
+            // also fits its token-major input in the retired BF16 capacity.
+            static_assert(K * (I / 2 + I / 16) + H / 2 + H / 16 <=
+                          K * I * sizeof(__nv_bfloat16));
+            auto* data      = reinterpret_cast<std::uint8_t*>(s.decode_product);
+            s.small_product = {data, data + assignments * (I / 2)};
+            auto* input     = s.small_product.scales + assignments * (I / 16);
+            s.small_input   = {input, input + tokens * (H / 2)};
         }
-    } else {
+    }
+    if (!vector_path) {
         const int jobs = assignments / job_columns(tokens) + E;
         e.groups       = {ints(E),           ints(E + 1), tokens > kSingleBlock ? ints(E) : nullptr,
                           ints(jobs),        ints(jobs),  ints(1),
@@ -131,7 +162,7 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
             s.packed_routes      = reinterpret_cast<int*>(input_scales + assignments * (H / 16));
         }
     }
-    if (tokens > kSmallBatch)
+    if (!vector_path)
         e.routed_sum = static_cast<float*>(arena.alloc(DType::FP32, {H, tokens}).data);
     return s;
 }

@@ -4,7 +4,9 @@
 #include "core/nvtx.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <algorithm>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -50,9 +52,15 @@ void discard_capture(cudaStream_t stream) noexcept {
 cudaGraph_t active_capture(cudaStream_t stream) {
     cudaStreamCaptureStatus status;
     cudaGraph_t graph = nullptr;
+#if CUDART_VERSION < 13000
+    check_graph(
+        cudaStreamGetCaptureInfo_v2(stream, &status, nullptr, &graph, nullptr, nullptr),
+        "cudaStreamGetCaptureInfo_v2");
+#else
     check_graph(
         cudaStreamGetCaptureInfo(stream, &status, nullptr, &graph, nullptr, nullptr, nullptr),
         "cudaStreamGetCaptureInfo");
+#endif
     if (status != cudaStreamCaptureStatusActive)
         throw std::logic_error("inline graph recording requires an active parent capture");
     return graph;
@@ -66,11 +74,59 @@ std::vector<cudaGraphNode_t> captured_nodes(cudaGraph_t graph) {
     return nodes;
 }
 
+// cudaGraphAddChildGraphNode reports only "operation not supported", which cannot be told apart
+// from a memory squeeze without knowing what the rejected graph contains. NINFER_GRAPH_DEBUG
+// dumps the node mix, the parent capture state and a few kernel names when the call fails.
+void describe_child_graph(cudaGraph_t child, std::size_t dependencies, cudaError_t error) {
+    std::size_t count = 0;
+    if (cudaGraphGetNodes(child, nullptr, &count) != cudaSuccess || count == 0) {
+        std::fprintf(stderr, "graph child rejected: %s (%d), nodes unreadable\n",
+                     cudaGetErrorName(error), static_cast<int>(error));
+        std::fflush(stderr);
+        return;
+    }
+    std::vector<cudaGraphNode_t> nodes(count);
+    if (cudaGraphGetNodes(child, nodes.data(), &count) != cudaSuccess) return;
+    std::map<int, int> types;
+    std::map<std::size_t, int> fan_out;
+    for (const auto node : nodes) {
+        cudaGraphNodeType type{};
+        if (cudaGraphNodeGetType(node, &type) != cudaSuccess) continue;
+        ++types[static_cast<int>(type)];
+        std::size_t dependents = 0;
+#if CUDART_VERSION < 13000
+        if (cudaGraphNodeGetDependentNodes(node, nullptr, &dependents) != cudaSuccess)
+#else
+        if (cudaGraphNodeGetDependentNodes(node, nullptr, nullptr, &dependents) != cudaSuccess)
+#endif
+            dependents = 0;
+        ++fan_out[dependents];
+    }
+    std::fprintf(stderr,
+                 "graph child rejected: %s (%d), child nodes %zu, parent deps %zu\n",
+                 cudaGetErrorName(error), static_cast<int>(error), nodes.size(), dependencies);
+    // Node types 0 kernel, 1 memcpy, 2 memset, 3 host, 4 child graph, 5 empty, 6 event wait,
+    // 7 event record, 10 mem alloc, 11 mem free, 12 conditional.
+    for (const auto& [type, total] : types)
+        std::fprintf(stderr, "  node type %d: %d\n", type, total);
+    for (const auto& [out, total] : fan_out)
+        std::fprintf(stderr, "  nodes with %zu dependents: %d\n", out, total);
+    std::fflush(stderr);
+}
+
 std::vector<cudaGraphNode_t> added_nodes(cudaGraph_t graph, std::vector<cudaGraphNode_t> before) {
     std::ranges::sort(before);
     auto nodes = captured_nodes(graph);
     std::erase_if(nodes, [&](auto node) { return std::ranges::binary_search(before, node); });
     return nodes;
+}
+
+// A patch replaces the kernel parameters of a recorded chain, so its own recording must not add
+// memory nodes either. Entering the scope reserves the staging arena before capture starts.
+void capture_kernel_body(DecodeGraphDefinition& definition, cudaStream_t stream,
+                         const std::function<void()>& body) {
+    CaptureScratchScope scratch(CaptureScratch::Arena);
+    definition.capture(stream, body);
 }
 
 bool cooperative_kernel(cudaGraphNode_t node) {
@@ -83,6 +139,15 @@ bool cooperative_kernel(cudaGraphNode_t node) {
 
 std::vector<cudaGraphNode_t> dependent_nodes(cudaGraphNode_t node) {
     std::size_t count = 0;
+#if CUDART_VERSION < 13000
+    check_graph(cudaGraphNodeGetDependentNodes(node, nullptr, &count),
+                "cudaGraphNodeGetDependentNodes");
+    std::vector<cudaGraphNode_t> nodes(count);
+    if (count) {
+        check_graph(cudaGraphNodeGetDependentNodes(node, nodes.data(), &count),
+                    "cudaGraphNodeGetDependentNodes");
+    }
+#else
     check_graph(cudaGraphNodeGetDependentNodes(node, nullptr, nullptr, &count),
                 "cudaGraphNodeGetDependentNodes");
     std::vector<cudaGraphNode_t> nodes(count);
@@ -92,6 +157,7 @@ std::vector<cudaGraphNode_t> dependent_nodes(cudaGraphNode_t node) {
         check_graph(cudaGraphNodeGetDependentNodes(node, nodes.data(), edges.data(), &count),
                     "cudaGraphNodeGetDependentNodes");
     }
+#endif
     return nodes;
 }
 
@@ -153,6 +219,9 @@ void DecodeGraphSection::end(cudaStream_t stream) {
 }
 
 void DecodeGraphSection::capture(cudaStream_t stream, const std::function<void()>& body) {
+    // The section validates its nodes as kernels or memcpys, so any staging allocation in the
+    // body has to come from the resident arena rather than the stream-ordered pool.
+    CaptureScratchScope scratch(CaptureScratch::Arena);
     begin(stream);
     body();
     end(stream);
@@ -189,17 +258,32 @@ DecodeGraphChild DecodeGraphDefinition::append_to(cudaStream_t stream) const {
     cudaGraph_t parent                  = nullptr;
     const cudaGraphNode_t* dependencies = nullptr;
     std::size_t count                   = 0;
+#if CUDART_VERSION < 13000
+    check_graph(
+        cudaStreamGetCaptureInfo_v2(stream, &status, nullptr, &parent, &dependencies, &count),
+        "cudaStreamGetCaptureInfo_v2");
+#else
     check_graph(
         cudaStreamGetCaptureInfo(stream, &status, nullptr, &parent, &dependencies, nullptr, &count),
         "cudaStreamGetCaptureInfo");
+#endif
     if (!ready() || status != cudaStreamCaptureStatusActive)
         throw std::logic_error("appending a child requires a definition and active capture");
     DecodeGraphChild child;
-    check_graph(cudaGraphAddChildGraphNode(&child.node, parent, dependencies, count, graph_),
-                "cudaGraphAddChildGraphNode");
+    const cudaError_t error =
+        cudaGraphAddChildGraphNode(&child.node, parent, dependencies, count, graph_);
+    if (error != cudaSuccess && std::getenv("NINFER_GRAPH_DEBUG"))
+        describe_child_graph(graph_, count, error);
+    check_graph(error, "cudaGraphAddChildGraphNode");
+#if CUDART_VERSION < 13000
+    check_graph(cudaStreamUpdateCaptureDependencies(stream, &child.node, 1,
+                                                    cudaStreamSetCaptureDependencies),
+                "cudaStreamUpdateCaptureDependencies");
+#else
     check_graph(cudaStreamUpdateCaptureDependencies(stream, &child.node, nullptr, 1,
                                                     cudaStreamSetCaptureDependencies),
                 "cudaStreamUpdateCaptureDependencies");
+#endif
     return child;
 }
 
@@ -228,7 +312,7 @@ void DecodeGraphDefinition::reset() noexcept { destroy_graph(graph_); }
 void DecodeGraphKernelPatch::capture(cudaStream_t stream, const std::function<void()>& body) {
     reset();
     DecodeGraphDefinition definition;
-    definition.capture(stream, body);
+    capture_kernel_body(definition, stream, body);
     std::size_t size = 0, roots = 0;
     check_graph(cudaGraphGetNodes(definition.graph_, nullptr, &size), "cudaGraphGetNodes");
     check_graph(cudaGraphGetRootNodes(definition.graph_, nullptr, &roots), "cudaGraphGetRootNodes");
@@ -280,6 +364,8 @@ void DecodeGraphKernelSlice::end(cudaStream_t stream) {
 }
 
 void DecodeGraphKernelSlice::capture(cudaStream_t stream, const std::function<void()>& body) {
+    // end() accepts an ordinary kernel chain only, so the body must not add pool memory nodes.
+    CaptureScratchScope scratch(CaptureScratch::Arena);
     begin(stream);
     try {
         body();

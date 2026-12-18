@@ -2,6 +2,7 @@
 
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/pipeline.cuh"
+#include "ops/common/cuda/tma_descriptor_block.cuh"
 #include "ops/common/host/launch.h"
 #include "ops/moe/kernels/cuda/block_scaled/clamped/nvfp4/activation_quant.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/clamped/launch.h"
@@ -17,6 +18,15 @@ using clamped::nvfp4::ActivationScale;
 struct alignas(128) Maps {
     CUtensorMap codes, weights, input_scales, weight_scales;
 };
+
+#ifdef _WIN32
+// MSVC cannot pass an alignas(128) struct by value as a kernel parameter (C2719). Keep the
+// descriptor block in a device buffer and hand the kernel a pointer; the TMA unit reads the
+// tensor map from that address. POSIX keeps the by-value __grid_constant__ spelling.
+#define NINFER_MOE_NVFP4_TMA_MAP_PARAM const Maps* __restrict__
+#else
+#define NINFER_MOE_NVFP4_TMA_MAP_PARAM const __grid_constant__ Maps
+#endif
 
 template <int Hidden, int Intermediate, int TopK, class ActivationFn, bool Divisors, bool Gate,
           int Columns, int Features, int Stages, int RowWarps, int TokenWarps,
@@ -435,7 +445,7 @@ emit_coalesced(const Job job, const ExpertMatrixDeviceView& bank,
 
 template <class S>
 __global__ __launch_bounds__(S::threads, 1) void kernel(
-    const __grid_constant__ Maps maps, const __grid_constant__ ExpertMatrixDeviceView bank,
+    NINFER_MOE_NVFP4_TMA_MAP_PARAM maps, const __grid_constant__ ExpertMatrixDeviceView bank,
     const __grid_constant__ clamped::Groups groups,
     const __grid_constant__ ActivationScale input_scale,
     const __grid_constant__ ActivationScale product_scale,
@@ -482,7 +492,13 @@ __global__ __launch_bounds__(S::threads, 1) void kernel(
         for (int i = 0, task; (task = task_at(i)) < tasks; ++i) {
             const auto job = get_job<S>(groups, bank, task);
             if (job.physical != UINT32_MAX)
-                produce<S>(tile, maps, shared_input ? job.relative : job.packed,
+                produce<S>(tile,
+#ifdef _WIN32
+                           *maps,
+#else
+                           maps,
+#endif
+                           shared_input ? job.relative : job.packed,
                            job.physical * (bank.code_stride / (S::k / 2)),
                            job.physical * (bank.scale_stride / 16), job.row_begin, epoch++);
             if constexpr (!S::persistent) break;
@@ -557,6 +573,12 @@ void launch(const ExpertMatrixDeviceView& bank, ActivationScale input_scale,
                        CU_TENSOR_MAP_SWIZZLE_NONE),
               make_map(bank.scales, 16, slots * (bank.scale_stride / 16) + rows * k / 256, 16,
                        S::scale_box_rows, CU_TENSOR_MAP_SWIZZLE_NONE, WeightPromotion)};
+#ifdef _WIN32
+    // Pool-backed staging outside captures; resident arena slots inside child graph captures.
+    NinferTmaBlock block(sizeof(maps), execution.stream());
+    auto* device_maps = block.as<Maps>();
+    ninfer_tma_store_descriptor(device_maps, &maps, sizeof(maps), execution.stream());
+#endif
     constexpr int epilogue =
         S::persistent && S::coalesced ? 16 * (S::warp_features + 4) * S::warps * sizeof(float) : 0;
     const int shared = common::prepare_shared<sizeof(Tile<S>) + epilogue, kernel<S>, true>();
@@ -565,9 +587,15 @@ void launch(const ExpertMatrixDeviceView& bank, ActivationScale input_scale,
                                                 BlocksPerSm * execution.multiprocessor_count())
                                      : tasks;
     kernel<S><<<blocks, S::threads, shared, execution.stream()>>>(
-        maps, bank, storage.groups, input_scale, product_scale, activation, coefficients,
+#ifdef _WIN32
+        device_maps,
+#else
+        maps,
+#endif
+        bank, storage.groups, input_scale, product_scale, activation, coefficients,
         storage.product_codes, static_cast<std::uint8_t*>(storage.product_scales),
         storage.routed_sum, tokens, broadcast, selected, a4_route);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops::detail::moe_cuda::block_scaled::nvfp4::tma

@@ -1,6 +1,19 @@
 #include "core/cpu/system.h"
 
+#ifdef _WIN32
+// The Windows 10+ API level is required for the multi-group affinity APIs
+// (GROUP_AFFINITY, GetLogicalProcessorInformationEx, SetThreadAffinityMask)
+// and for this SDK's NTDDI_VERSION mapping of the file-API enums.
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WINVER
+#define WINVER 0x0A00
+#endif
+#include <windows.h>
+#else
 #include <hwloc.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -13,9 +26,49 @@
 #include <system_error>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace ninfer {
 namespace {
+
+#ifdef _WIN32
+
+int win_errno(DWORD error) {
+    switch (error) {
+    case ERROR_ACCESS_DENIED:
+        return EACCES;
+    case ERROR_INVALID_PARAMETER:
+        return EINVAL;
+    case ERROR_NOT_ENOUGH_MEMORY:
+        return ENOMEM;
+    default:
+        return EIO;
+    }
+}
+
+void check_win(bool ok, const char* operation) {
+    if (!ok) throw std::system_error(win_errno(::GetLastError()), std::generic_category(),
+                                     operation);
+}
+
+// Flat processor identity = group * 64 + bit, matching the affinity API.
+// GROUP_AFFINITY carries one KAFFINITY word plus its group number.
+std::vector<std::uint32_t> flat_cpus(const GROUP_AFFINITY& mask) {
+    std::vector<std::uint32_t> result;
+    const auto group = static_cast<std::uint32_t>(mask.Group);
+    for (int bit = 0; bit < 64; ++bit)
+        if (mask.Mask & (1ULL << bit))
+            result.push_back(group * 64 + static_cast<std::uint32_t>(bit));
+    return result;
+}
+
+bool covers(const GROUP_AFFINITY& mask, std::uint32_t cpu) {
+    const DWORD group = cpu / 64;
+    const int bit     = static_cast<int>(cpu % 64);
+    return group == mask.Group && (mask.Mask & (1ULL << bit)) != 0;
+}
+
+#else
 
 struct Bitmap {
     Bitmap() : value(hwloc_bitmap_alloc()) {
@@ -46,7 +99,100 @@ bool data_cache(hwloc_obj_type_t type) {
            type == HWLOC_OBJ_L4CACHE || type == HWLOC_OBJ_L5CACHE;
 }
 
+#endif
 } // namespace
+
+#ifdef _WIN32
+
+// GetLogicalProcessorInformationEx(RelationAll) replaces hwloc's topology walk:
+// RelationProcessorCore elements are cores, RelationCache elements are the cache
+// hierarchy (instruction caches excluded, as by data_cache()).
+
+struct CpuTopology::Impl {
+    CpuTopologyInfo info;
+};
+
+CpuTopology::CpuTopology() : impl_(std::make_unique<Impl>()) {
+    auto& info = impl_->info;
+
+    // ReturnedLength is in/out: it must carry the buffer size on input, and a
+    // short buffer reports the required size through it. Records are variable
+    // length, so the walk below advances by each element's Size.
+    std::vector<std::byte> storage;
+    DWORD returned = 0;
+    for (;;) {
+        returned = static_cast<DWORD>(storage.size());
+        if (::GetLogicalProcessorInformationEx(
+                RelationAll,
+                reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(storage.data()),
+                &returned))
+            break;
+        if (::GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+            check_win(false, "discover CPU topology");
+        storage.resize(returned);
+    }
+    auto* element       = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(storage.data());
+    const std::byte* end = storage.data() + returned;
+
+    // The process's allowed processor set limits the snapshot. This SDK's
+    // GetProcessAffinityMask hands both masks out as pointer-sized words.
+    DWORD_PTR allowed_mask = 0;
+    DWORD_PTR system_mask  = 0;
+    if (!::GetProcessAffinityMask(::GetCurrentProcess(), &allowed_mask, &system_mask))
+        check_win(false, "read CPU affinity");
+    GROUP_AFFINITY allowed{};
+    allowed.Mask  = static_cast<KAFFINITY>(allowed_mask);
+    allowed.Group = 0;
+
+    // This SDK's RELATIONSHIP layout has no physical-core membership (the
+    // PROCESSOR_RELATIONSHIP union is efficiency flags only), so every logical
+    // processor is reported as its own core, matching what GetLogicalProcessorInformation
+    // yields on the same OS generation.
+    struct RawCache {
+        std::uint32_t level;
+        std::uint64_t bytes;
+        std::uint32_t line_bytes;
+        GROUP_AFFINITY mask;
+    };
+    std::vector<RawCache> raw_caches;
+    for (auto* it = element; reinterpret_cast<const std::byte*>(it) < end;
+         it      = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(
+             reinterpret_cast<std::byte*>(it) + it->Size)) {
+        if (it->Relationship != RelationCache) continue;
+        const auto& cache = it->Cache;
+        if (cache.Type == CacheInstruction) continue; // instruction caches only
+        raw_caches.push_back({cache.Level, cache.CacheSize, cache.LineSize,
+                              {.Mask = cache.GroupMask.Mask, .Group = cache.GroupMask.Group}});
+    }
+
+    // Lowest level first, so the first cache covering a processor is the closest
+    // one, as in hwloc's parent walk from the PU.
+    std::stable_sort(raw_caches.begin(), raw_caches.end(),
+                     [](const auto& a, const auto& b) { return a.level < b.level; });
+
+    std::vector<std::uint32_t> logical = flat_cpus(allowed);
+    if (logical.empty()) throw std::runtime_error("no available CPUs");
+
+    std::map<std::size_t, std::uint32_t> raw_to_id;
+    for (std::size_t i = 0; i < raw_caches.size(); ++i) {
+        raw_to_id[i] = static_cast<std::uint32_t>(info.caches.size());
+        info.caches.push_back({static_cast<std::uint32_t>(i), raw_caches[i].level,
+                               raw_caches[i].bytes, raw_caches[i].line_bytes});
+    }
+
+    for (std::size_t i = 0; i < logical.size(); ++i) {
+        const auto cpu = logical[i];
+        CpuProcessor processor{.cpu = cpu, .core = static_cast<std::uint32_t>(i)};
+        for (std::size_t c = 0; c < raw_caches.size(); ++c)
+            if (covers(raw_caches[c].mask, cpu)) {
+                processor.cache = raw_to_id[c];
+                break;
+            }
+        info.processors.push_back(processor);
+    }
+}
+
+#else
 
 struct CpuTopology::Impl {
     hwloc_topology_t topology = nullptr;
@@ -93,9 +239,28 @@ CpuTopology::CpuTopology() : impl_(std::make_unique<Impl>()) {
     if (state.info.processors.empty()) throw std::runtime_error("no available CPUs");
 }
 
+#endif
+
 CpuTopology::~CpuTopology() = default;
 
 const CpuTopologyInfo& CpuTopology::info() const noexcept { return impl_->info; }
+
+#ifdef _WIN32
+
+CpuAffinity current_thread_affinity(const CpuTopology&) {
+    // Windows exposes no thread-affinity readback; the process-allowed set is
+    // the widest set this thread may use, which is what callers need.
+    DWORD_PTR mask        = 0;
+    DWORD_PTR system_mask = 0;
+    if (!::GetProcessAffinityMask(::GetCurrentProcess(), &mask, &system_mask))
+        check_win(false, "read CPU affinity");
+    GROUP_AFFINITY affinity{};
+    affinity.Mask  = static_cast<KAFFINITY>(mask);
+    affinity.Group = 0;
+    return flat_cpus(affinity);
+}
+
+#else
 
 CpuAffinity current_thread_affinity(const CpuTopology& topology) {
     Bitmap bitmap;
@@ -103,6 +268,8 @@ CpuAffinity current_thread_affinity(const CpuTopology& topology) {
           "read CPU affinity");
     return cpu_list(bitmap.value);
 }
+
+#endif
 
 void validate_cpu_affinity(const CpuTopologyInfo& topology, std::span<const std::uint32_t> cpus) {
     if (cpus.empty()) throw std::invalid_argument("CPU affinity must not be empty");
@@ -114,6 +281,32 @@ void validate_cpu_affinity(const CpuTopologyInfo& topology, std::span<const std:
             throw std::invalid_argument("CPU affinity is unavailable or duplicated");
     }
 }
+
+#ifdef _WIN32
+
+void bind_current_thread(const CpuTopology& topology, std::span<const std::uint32_t> cpus) {
+    validate_cpu_affinity(topology.info(), cpus);
+    DWORD mask = 0;
+    for (const auto cpu : cpus) {
+        if (cpu >= 32)
+            throw std::invalid_argument("CPU affinity exceeds single-group DWORD support");
+        mask |= static_cast<DWORD>(1ULL << (cpu % 64));
+    }
+    if (!::SetThreadAffinityMask(::GetCurrentThread(), mask))
+        throw std::system_error(win_errno(::GetLastError()), std::generic_category(),
+                                "bind CPU thread");
+    // Windows exposes no thread-affinity readback; verify the request against
+    // the process-allowed set instead.
+    DWORD_PTR allowed_mask = 0;
+    DWORD_PTR system_mask  = 0;
+    if (!::GetProcessAffinityMask(::GetCurrentProcess(), &allowed_mask, &system_mask))
+        throw std::system_error(win_errno(::GetLastError()), std::generic_category(),
+                                "verify CPU affinity");
+    if ((mask & static_cast<DWORD>(allowed_mask)) != mask)
+        throw std::runtime_error("CPU affinity did not match the requested set");
+}
+
+#else
 
 void bind_current_thread(const CpuTopology& topology, std::span<const std::uint32_t> cpus) {
     validate_cpu_affinity(topology.info(), cpus);
@@ -128,6 +321,8 @@ void bind_current_thread(const CpuTopology& topology, std::span<const std::uint3
     if (!hwloc_bitmap_isequal(actual.value, requested.value))
         throw std::runtime_error("CPU affinity did not match the requested set");
 }
+
+#endif
 
 CpuAffinity cpu_worker_order(const CpuTopologyInfo& topology, bool use_smt) {
     auto processors = topology.processors;

@@ -13,6 +13,13 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <malloc.h>
+#include <windows.h>
+#include <winioctl.h>
 #endif
 
 namespace ninfer::models::context {
@@ -29,6 +36,35 @@ std::uint32_t env_u32(const char* name, std::uint32_t fallback) {
 std::string sys_error(const char* what, const std::string& path, int err) {
     return std::string(what) + " (" + path + "): " + std::strerror(err);
 }
+
+#ifdef _WIN32
+std::string win_error(const char* what, const std::string& path, DWORD err) {
+    char* msg = nullptr;
+    FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                       FORMAT_MESSAGE_IGNORE_INSERTS,
+                   nullptr, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+                   reinterpret_cast<LPSTR>(&msg), 0, nullptr);
+    std::string out = std::string(what) + " (" + path + "): winerr=" + std::to_string(err);
+    if (msg) {
+        out += " ";
+        out += msg;
+        LocalFree(msg);
+    }
+    return out;
+}
+
+HANDLE thread_io_event() {
+    struct EventHolder {
+        HANDLE ev = nullptr;
+        EventHolder() : ev(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+        ~EventHolder() {
+            if (ev) CloseHandle(ev);
+        }
+    };
+    thread_local EventHolder holder;
+    return holder.ev;
+}
+#endif
 
 std::vector<NvmeOp> coalesce_ops(std::vector<NvmeOp> input) {
     constexpr std::size_t kMaxCoalesce = 4ULL << 20;
@@ -77,8 +113,58 @@ NvmeColdTier::NvmeColdTier(std::string path, std::size_t capacity_bytes, std::ui
     if (path_.empty() || capacity_bytes_ == 0)
         throw std::invalid_argument("NvmeColdTier requires a non-empty path and positive capacity");
     num_threads = std::clamp(num_threads, 1u, 8u);
-#ifndef __linux__
-    throw std::runtime_error("NvmeColdTier is only supported on Linux");
+#if !defined(__linux__) && !defined(_WIN32)
+    throw std::runtime_error("NvmeColdTier is only supported on Linux and Windows");
+#elif defined(_WIN32)
+    const std::filesystem::path fs_path(path_);
+    if (fs_path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(fs_path.parent_path(), ec);
+    }
+    const std::wstring wpath = fs_path.wstring();
+    HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING |
+                               FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED,
+                           nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        direct_io_ = true;
+    } else {
+        h = CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                        CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED,
+                        nullptr);
+        direct_io_ = false;
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error(win_error("NvmeColdTier CreateFileW failed", path_, GetLastError()));
+    }
+    handle_ = h;
+    DWORD ignored_bytes = 0;
+    (void)DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &ignored_bytes, nullptr);
+    LARGE_INTEGER li{};
+    li.QuadPart = static_cast<LONGLONG>(file_bytes_);
+    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) {
+        const DWORD err = GetLastError();
+        CloseHandle(h);
+        handle_ = nullptr;
+        DeleteFileW(wpath.c_str());
+        throw std::runtime_error(win_error("NvmeColdTier SetEndOfFile failed", path_, err));
+    }
+
+    worker_scratch_.resize(num_threads, nullptr);
+    for (std::uint32_t i = 0; i < num_threads; ++i) {
+        void* ptr = _aligned_malloc(kScratchBytes + kBlockAlign, kBlockAlign);
+        if (!ptr) throw std::bad_alloc();
+        std::memset(ptr, 0, kScratchBytes + kBlockAlign);
+        worker_scratch_[i] = static_cast<std::byte*>(ptr);
+    }
+    workers_.reserve(num_threads);
+    for (std::uint32_t i = 0; i < num_threads; ++i) {
+        workers_.emplace_back([this, i] { worker_loop(i); });
+    }
 #else
     const std::filesystem::path fs_path(path_);
     if (fs_path.has_parent_path()) {
@@ -128,7 +214,11 @@ NvmeColdTier::~NvmeColdTier() {
         if (t.joinable()) t.join();
     }
     for (auto* ptr : worker_scratch_) {
+#ifdef _WIN32
+        if (ptr) _aligned_free(ptr);
+#else
         if (ptr) std::free(ptr);
+#endif
     }
 #ifdef __linux__
     if (fd_ >= 0) {
@@ -136,6 +226,15 @@ NvmeColdTier::~NvmeColdTier() {
         fd_ = -1;
     }
     if (!path_.empty()) (void)::unlink(path_.c_str());
+#elif defined(_WIN32)
+    if (handle_) {
+        CloseHandle(static_cast<HANDLE>(handle_));
+        handle_ = nullptr;
+    }
+    if (!path_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(path_), ec);
+    }
 #endif
 }
 
@@ -244,6 +343,34 @@ void NvmeColdTier::pwrite_all(const void* buf, std::size_t bytes, std::uint64_t 
         offset += static_cast<std::uint64_t>(n);
         rem -= static_cast<std::size_t>(n);
     }
+#elif defined(_WIN32)
+    const auto* ptr = static_cast<const std::byte*>(buf);
+    std::size_t rem = bytes;
+    HANDLE h        = static_cast<HANDLE>(handle_);
+    HANDLE ev       = thread_io_event();
+    while (rem > 0) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(rem, 64ULL << 20));
+        OVERLAPPED ov{};
+        ov.Offset     = static_cast<DWORD>(offset & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        ov.hEvent     = ev;
+        ResetEvent(ev);
+        DWORD written = 0;
+        if (!WriteFile(h, ptr, chunk, &written, &ov)) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                throw std::runtime_error(win_error("NvmeColdTier WriteFile failed", path_, err));
+            }
+            if (!GetOverlappedResult(h, &ov, &written, TRUE)) {
+                throw std::runtime_error(
+                    win_error("NvmeColdTier WriteFile overlapped failed", path_, GetLastError()));
+            }
+        }
+        if (written == 0) throw std::runtime_error("NvmeColdTier WriteFile returned 0");
+        ptr += written;
+        offset += static_cast<std::uint64_t>(written);
+        rem -= static_cast<std::size_t>(written);
+    }
 #else
     (void)buf;
     (void)bytes;
@@ -268,6 +395,46 @@ void NvmeColdTier::pread_all(void* buf, std::size_t bytes, std::uint64_t offset)
         ptr += n;
         offset += static_cast<std::uint64_t>(n);
         rem -= static_cast<std::size_t>(n);
+    }
+#elif defined(_WIN32)
+    auto* ptr       = static_cast<std::byte*>(buf);
+    std::size_t rem = bytes;
+    HANDLE h        = static_cast<HANDLE>(handle_);
+    HANDLE ev       = thread_io_event();
+    while (rem > 0) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(rem, 64ULL << 20));
+        OVERLAPPED ov{};
+        ov.Offset     = static_cast<DWORD>(offset & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        ov.hEvent     = ev;
+        ResetEvent(ev);
+        DWORD got = 0;
+        if (!ReadFile(h, ptr, chunk, &got, &ov)) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_HANDLE_EOF) {
+                std::memset(ptr, 0, rem);
+                return;
+            }
+            if (err != ERROR_IO_PENDING) {
+                throw std::runtime_error(win_error("NvmeColdTier ReadFile failed", path_, err));
+            }
+            if (!GetOverlappedResult(h, &ov, &got, TRUE)) {
+                const DWORD oerr = GetLastError();
+                if (oerr == ERROR_HANDLE_EOF) {
+                    std::memset(ptr, 0, rem);
+                    return;
+                }
+                throw std::runtime_error(
+                    win_error("NvmeColdTier ReadFile overlapped failed", path_, oerr));
+            }
+        }
+        if (got == 0) {
+            std::memset(ptr, 0, rem);
+            return;
+        }
+        ptr += got;
+        offset += static_cast<std::uint64_t>(got);
+        rem -= static_cast<std::size_t>(got);
     }
 #else
     (void)buf;
@@ -398,6 +565,18 @@ void NvmeColdTier::clear_impl(std::uint64_t dst_off, std::size_t bytes, std::byt
     if ((dst_off & (kBlockAlign - 1)) == 0 && (bytes & (kBlockAlign - 1)) == 0) {
         if (::fallocate(fd_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
                         static_cast<off_t>(dst_off), static_cast<off_t>(bytes)) == 0) {
+            clear_ops_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+#elif defined(_WIN32)
+    if ((dst_off & (kBlockAlign - 1)) == 0 && (bytes & (kBlockAlign - 1)) == 0) {
+        FILE_ZERO_DATA_INFORMATION zdi{};
+        zdi.FileOffset.QuadPart      = static_cast<LONGLONG>(dst_off);
+        zdi.BeyondFinalZero.QuadPart = static_cast<LONGLONG>(dst_off + bytes);
+        DWORD ignored                = 0;
+        if (DeviceIoControl(static_cast<HANDLE>(handle_), FSCTL_SET_ZERO_DATA, &zdi, sizeof(zdi),
+                            nullptr, 0, &ignored, nullptr)) {
             clear_ops_.fetch_add(1, std::memory_order_relaxed);
             return;
         }

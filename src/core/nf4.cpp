@@ -1,3 +1,4 @@
+#include "core/cpu/system.h"
 #include "core/nf4.h"
 
 #include <algorithm>
@@ -10,6 +11,13 @@
 #endif
 
 namespace ninfer {
+namespace detail {
+// Defined in nf4_avx512.cpp, the only translation unit compiled with
+// /arch:AVX512 (MSVC has no per-function target("...") attributes).
+void decode_nf4_row_avx512(const std::uint8_t* row, std::size_t width, const Nf4Bf16Lut& lut,
+                           std::uint16_t* output);
+} // namespace detail
+
 namespace {
 
 struct BinaryValue {
@@ -49,26 +57,10 @@ std::uint16_t rounded_ratio(std::uint64_t numerator, std::uint64_t denominator, 
 }
 
 #if defined(__x86_64__)
-__attribute__((target("avx512bw,avx512vl"))) void decode_avx512(const std::uint8_t* row,
-                                                                std::size_t width,
-                                                                const Nf4Bf16Lut& lut,
-                                                                std::uint16_t* output) {
-    const auto nibble = _mm_set1_epi8(15);
-    for (std::size_t group = 0; group < width / 16; ++group) {
-        const auto scale   = row[width / 2 + group];
-        const auto codes   = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row + group * 8));
-        const auto lo      = _mm_and_si128(codes, nibble);
-        const auto hi      = _mm_and_si128(_mm_srli_epi16(codes, 4), nibble);
-        const auto indices = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(lo, hi));
-        const auto words =
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lut.words.data() + 16 * scale));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(output + group * 16),
-                            _mm256_permutexvar_epi16(indices, words));
-    }
-}
-
-__attribute__((target("avx2"))) void decode_avx2(const std::uint8_t* row, std::size_t width,
-                                                 const Nf4Bf16Lut& lut, std::uint16_t* output) {
+// The AVX512BW/VL body lives in nf4_avx512.cpp; this file is compiled with
+// /arch:AVX2 and selects between the bodies at runtime via CPUID.
+void decode_avx2(const std::uint8_t* row, std::size_t width, const Nf4Bf16Lut& lut,
+                 std::uint16_t* output) {
     const auto nibble = _mm_set1_epi8(15);
     for (std::size_t g = 0; g < width / 16; ++g) {
         const auto codes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row + g * 8));
@@ -146,14 +138,28 @@ void decode_nf4_row_validated(std::span<const std::byte> encoded, const Nf4Bf16L
     const auto* row = reinterpret_cast<const std::uint8_t*>(encoded.data());
     const auto k    = output.size();
 #if defined(__x86_64__)
+#    ifdef _MSC_VER
+    // MSVC has no __builtin_cpu_supports; the engine's CPUID snapshot gates
+    // the same paths.
+    const auto features = current_cpu_features();
+    if (features.has(CpuFeature::Avx512Bw) && features.has(CpuFeature::Avx512Vl)) {
+        detail::decode_nf4_row_avx512(row, k, lut, output.data());
+        return;
+    }
+    if (features.has(CpuFeature::Avx2)) {
+        decode_avx2(row, k, lut, output.data());
+        return;
+    }
+#    else
     if (__builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl")) {
-        decode_avx512(row, k, lut, output.data());
+        detail::decode_nf4_row_avx512(row, k, lut, output.data());
         return;
     }
     if (__builtin_cpu_supports("avx2")) {
         decode_avx2(row, k, lut, output.data());
         return;
     }
+#    endif
 #elif defined(__aarch64__)
     decode_neon(row, k, lut, output.data());
     return;

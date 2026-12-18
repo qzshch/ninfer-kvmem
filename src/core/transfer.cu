@@ -186,8 +186,16 @@ void CudaCopyBatch::submit(CudaExecutionView execution) const {
     cudaMemcpyAttributes attributes{};
     attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     std::size_t first         = 0;
+#if CUDART_VERSION < 13000
+    std::size_t fail_idx      = 0;
+    CUDA_CHECK(cudaMemcpyBatchAsync(const_cast<void**>(destinations_.data()),
+                                    const_cast<void**>(sources_.data()),
+                                    const_cast<std::size_t*>(sizes_.data()), count_,
+                                    &attributes, &first, 1, &fail_idx, execution.stream()));
+#else
     CUDA_CHECK(cudaMemcpyBatchAsync(destinations_.data(), sources_.data(), sizes_.data(), count_,
                                     &attributes, &first, 1, execution.stream()));
+#endif
 }
 
 CudaHostCopyBatch::CudaHostCopyBatch(Device device, std::size_t capacity)
@@ -218,8 +226,16 @@ void CudaHostCopyBatch::submit(CudaExecutionView execution) const {
     cudaMemcpyAttributes attributes{};
     attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     std::size_t first         = 0;
+#if CUDART_VERSION < 13000
+    std::size_t fail_idx      = 0;
+    check_copy(cudaMemcpyBatchAsync(const_cast<void**>(destinations_.data()),
+                                    const_cast<void**>(sources_.data()),
+                                    const_cast<std::size_t*>(sizes_.data()), count_,
+                                    &attributes, &first, 1, &fail_idx, execution.stream()));
+#else
     check_copy(cudaMemcpyBatchAsync(destinations_.data(), sources_.data(), sizes_.data(), count_,
                                     &attributes, &first, 1, execution.stream()));
+#endif
 }
 
 } // namespace ninfer

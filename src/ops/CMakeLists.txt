@@ -1,5 +1,5 @@
 # Compile policy is owned here; each semantic family explicitly contributes sources.
-add_library(ninfer_ops SHARED)
+add_library(ninfer_ops STATIC)
 ninfer_internal_includes(ninfer_ops)
 ninfer_cuda_library(ninfer_ops)
 target_link_libraries(ninfer_ops PUBLIC ninfer_core PRIVATE ninfer_ops_non_rdc)
@@ -9,7 +9,7 @@ target_link_libraries(ninfer_ops PUBLIC ninfer_core PRIVATE ninfer_ops_non_rdc)
 add_library(ninfer_ops_non_rdc STATIC)
 ninfer_internal_includes(ninfer_ops_non_rdc)
 ninfer_cuda_non_rdc_archive(ninfer_ops_non_rdc)
-target_link_libraries(ninfer_ops_non_rdc PRIVATE ninfer_core CUDA::cudart CUDA::cuda_driver)
+target_link_libraries(ninfer_ops_non_rdc PRIVATE ninfer_core ${NINFER_CUDART_TARGET} CUDA::cuda_driver)
 
 target_sources(ninfer_ops PRIVATE weight_input.cpp)
 include("${CMAKE_CURRENT_LIST_DIR}/collective/sources.cmake")
@@ -34,3 +34,10 @@ include("${CMAKE_CURRENT_LIST_DIR}/normalization/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/rope/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/softmax_attention/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/moe/sources.cmake")
+
+if(WIN32 AND CUDAToolkit_VERSION VERSION_LESS "13.0")
+  # Work around deterministic CUDA 12.9 ptxas -O3 segfault (0xC0000005) on Inkling-2 softcap.cu
+  set_source_files_properties(
+    "${CMAKE_CURRENT_LIST_DIR}/moe/routed_swiglu/cuda/nvfp4/rtx5090/softcap.cu"
+    PROPERTIES COMPILE_OPTIONS "-Xptxas=-O0")
+endif()
