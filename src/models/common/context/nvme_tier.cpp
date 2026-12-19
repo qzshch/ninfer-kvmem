@@ -39,17 +39,27 @@ std::string sys_error(const char* what, const std::string& path, int err) {
 
 #ifdef _WIN32
 std::string win_error(const char* what, const std::string& path, DWORD err) {
-    char* msg = nullptr;
-    FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
-                       FORMAT_MESSAGE_IGNORE_INSERTS,
-                   nullptr, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-                   reinterpret_cast<LPSTR>(&msg), 0, nullptr);
+    wchar_t* wmsg = nullptr;
+    const DWORD wlen = FormatMessageW(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+            FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, err, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
+        reinterpret_cast<LPWSTR>(&wmsg), 0, nullptr);
     std::string out = std::string(what) + " (" + path + "): winerr=" + std::to_string(err);
-    if (msg) {
-        out += " ";
-        out += msg;
-        LocalFree(msg);
+    if (wmsg && wlen > 0) {
+        const int u8len =
+            WideCharToMultiByte(CP_UTF8, 0, wmsg, static_cast<int>(wlen), nullptr, 0, nullptr, nullptr);
+        if (u8len > 0) {
+            std::string u8(static_cast<std::size_t>(u8len), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, wmsg, static_cast<int>(wlen), u8.data(), u8len, nullptr, nullptr);
+            while (!u8.empty() && (u8.back() == '\r' || u8.back() == '\n' || u8.back() == ' ')) u8.pop_back();
+            if (!u8.empty()) {
+                out += " ";
+                out += u8;
+            }
+        }
     }
+    if (wmsg) LocalFree(wmsg);
     return out;
 }
 

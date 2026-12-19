@@ -1208,6 +1208,11 @@ void QsaKvMem::materialize_impl(std::uint32_t layer, const ops::QsaKvMemCollectA
         }
 
         ops::qsa_kvmem_collect_missing(args, cuda);
+#ifdef _WIN32
+        // Force-flush Windows WDDM user-mode command buffer immediately so the GPU
+        // executes the segment + collect kernel without waiting for WDDM batching.
+        (void)cudaStreamQuery(cuda.stream());
+#endif
         if (qsa_diag) {
             const cudaError_t la = cudaGetLastError();
             if (la != cudaSuccess) {
