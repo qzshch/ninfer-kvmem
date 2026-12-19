@@ -391,6 +391,7 @@ void CudaCompletionEvent::synchronize() const {
 namespace {
 
 thread_local CaptureScratch capture_scratch_policy = CaptureScratch::Pool;
+thread_local int win_graph_capture_depth           = 0;
 std::atomic<std::size_t> capture_arena_cursor{0};
 
 // One resident staging region per process. Graph capture on a device-bound thread allocates
@@ -398,7 +399,7 @@ std::atomic<std::size_t> capture_arena_cursor{0};
 // rewound, so every captured launch keeps a distinct address even when separate graph
 // executables replay concurrently. The size covers one descriptor block per captured launch of
 // every lane, batch shape, slot, and context-bucket variant built during startup.
-constexpr std::size_t kCaptureArenaBytes = 16U << 20;
+constexpr std::size_t kCaptureArenaBytes = 64U << 20;
 constexpr std::size_t kCaptureArenaAlign = 128;
 
 [[nodiscard]] void* capture_arena_base() noexcept {
@@ -415,7 +416,21 @@ constexpr std::size_t kCaptureArenaAlign = 128;
 
 } // namespace
 
-CaptureScratch capture_scratch() noexcept { return capture_scratch_policy; }
+void win_graph_capture_enter() noexcept {
+    ++win_graph_capture_depth;
+    (void)capture_arena_base();
+}
+
+void win_graph_capture_exit() noexcept {
+    if (win_graph_capture_depth > 0) --win_graph_capture_depth;
+}
+
+CaptureScratch capture_scratch() noexcept {
+#ifdef _WIN32
+    if (win_graph_capture_depth > 0) return CaptureScratch::Arena;
+#endif
+    return capture_scratch_policy;
+}
 
 CaptureScratchScope::CaptureScratchScope(CaptureScratch scratch) noexcept
     : previous_(std::exchange(capture_scratch_policy, scratch)) {

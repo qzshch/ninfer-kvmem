@@ -12,6 +12,10 @@
 #include <utility>
 
 namespace ninfer {
+#ifdef _WIN32
+void win_graph_capture_enter() noexcept;
+void win_graph_capture_exit() noexcept;
+#endif
 namespace {
 
 void check_graph(cudaError_t error, const char* operation) {
@@ -95,7 +99,7 @@ void describe_child_graph(cudaGraph_t child, std::size_t dependencies, cudaError
         ++types[static_cast<int>(type)];
         std::size_t dependents = 0;
 #if CUDART_VERSION < 13000
-        if (cudaGraphNodeGetDependentNodes(node, nullptr, &dependents) != cudaSuccess)
+        if (cudaGraphNodeGetDependentNodes_v2(node, nullptr, nullptr, &dependents) != cudaSuccess)
 #else
         if (cudaGraphNodeGetDependentNodes(node, nullptr, nullptr, &dependents) != cudaSuccess)
 #endif
@@ -140,12 +144,13 @@ bool cooperative_kernel(cudaGraphNode_t node) {
 std::vector<cudaGraphNode_t> dependent_nodes(cudaGraphNode_t node) {
     std::size_t count = 0;
 #if CUDART_VERSION < 13000
-    check_graph(cudaGraphNodeGetDependentNodes(node, nullptr, &count),
-                "cudaGraphNodeGetDependentNodes");
+    check_graph(cudaGraphNodeGetDependentNodes_v2(node, nullptr, nullptr, &count),
+                "cudaGraphNodeGetDependentNodes_v2");
     std::vector<cudaGraphNode_t> nodes(count);
     if (count) {
-        check_graph(cudaGraphNodeGetDependentNodes(node, nodes.data(), &count),
-                    "cudaGraphNodeGetDependentNodes");
+        std::vector<cudaGraphEdgeData> edges(count);
+        check_graph(cudaGraphNodeGetDependentNodes_v2(node, nodes.data(), edges.data(), &count),
+                    "cudaGraphNodeGetDependentNodes_v2");
     }
 #else
     check_graph(cudaGraphNodeGetDependentNodes(node, nullptr, nullptr, &count),
@@ -288,12 +293,22 @@ DecodeGraphChild DecodeGraphDefinition::append_to(cudaStream_t stream) const {
 }
 
 DecodeGraphCapture::DecodeGraphCapture(cudaStream_t stream) : stream_(stream) {
+#ifdef _WIN32
+    // Avoid capturing cudaMallocAsync/cudaFreeAsync nodes on Windows CUDA 12.9 WDDM graphs:
+    // route all NinferTmaBlock staging during graph capture through the resident arena.
+    win_graph_capture_enter();
+#endif
     check_graph(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal),
                 "cudaStreamBeginCapture");
 }
 
 DecodeGraphCapture::~DecodeGraphCapture() {
-    if (stream_) discard_capture(stream_);
+    if (stream_) {
+        discard_capture(stream_);
+#ifdef _WIN32
+        win_graph_capture_exit();
+#endif
+    }
 }
 
 DecodeGraphDefinition DecodeGraphCapture::finish() {
@@ -301,6 +316,9 @@ DecodeGraphDefinition DecodeGraphCapture::finish() {
     DecodeGraphDefinition definition;
     const auto error = cudaStreamEndCapture(stream_, &definition.graph_);
     stream_          = nullptr;
+#ifdef _WIN32
+    win_graph_capture_exit();
+#endif
     check_graph(error, "cudaStreamEndCapture");
     return definition;
 }
